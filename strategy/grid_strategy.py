@@ -77,3 +77,36 @@ def detect_grid_crossing(
     crossed_levels.sort(reverse=current_price < previous_price)
 
     return crossed_levels
+
+def generate_grid_signals(
+    previous_price: float,
+    current_price: float,
+    grid_levels: list[float],
+) -> list[dict]:
+    """Generate simulated trading signals for crossed grid levels."""
+
+    crossed_levels = detect_grid_crossing(
+        previous_price,
+        current_price,
+        grid_levels,
+    )
+
+    signals = []
+
+    # No crossed levels means there is no trading signal.
+    if not crossed_levels:
+        return signals
+
+    # Select a signal based on the direction of price movement.
+    if current_price < previous_price:
+        action = "BUY"
+    else:
+        action = "SELL"
+
+    for level in crossed_levels:
+        signals.append({
+            "action": action,
+            "price": level,
+        })
+
+    return signals
