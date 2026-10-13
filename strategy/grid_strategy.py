@@ -50,3 +50,30 @@ def find_nearest_grid_level(
         raise ValueError("Grid levels cannot be empty.")
 
     return min(grid_levels, key=lambda level: abs(level - current_price))
+
+def detect_grid_crossing(
+    previous_price: float,
+    current_price: float,
+    grid_levels: list[float],
+) -> list[float]:
+    """Return grid levels crossed between two consecutive prices."""
+
+    if previous_price <= 0 or current_price <= 0:
+        raise ValueError("Prices must be greater than zero.")
+
+    if not grid_levels:
+        raise ValueError("Grid levels cannot be empty.")
+
+    # Find levels crossed while the price moved down or up.
+    crossed_levels = [
+        level
+        for level in grid_levels
+        if min(previous_price, current_price) < level
+        <= max(previous_price, current_price)
+    ]
+
+    # Downward movement: highest crossed level first.
+    # Upward movement: lowest crossed level first.
+    crossed_levels.sort(reverse=current_price < previous_price)
+
+    return crossed_levels
