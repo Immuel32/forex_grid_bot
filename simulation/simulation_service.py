@@ -14,9 +14,8 @@ from execution.order_manager import (
 
 def run_simulation(
     file_path: str,
-    quantity: float = 1000,
+    quantity: float = 50,
     daily_loss: float = 0.0,
-    estimated_trade_risk: float = 0.03,
     initial_balance: float = INITIAL_BALANCE,
 ) -> dict:
     """Run the grid strategy against historical candle data."""
@@ -28,8 +27,8 @@ def run_simulation(
     if daily_loss < 0:
         raise ValueError("Daily loss cannot be negative.")
 
-    if estimated_trade_risk < 0:
-        raise ValueError("Estimated trade risk cannot be negative.")
+    if initial_balance <= 0:
+        raise ValueError("Initial balance must be greater than zero.")
 
     # Load and validate the historical market data.
     data = load_market_data(file_path)
@@ -78,13 +77,12 @@ def run_simulation(
 
             signals_found.append(signal_record)
 
-            # Pass the signal through the order and risk managers.
+            # Let the order manager calculate risk and check approval.
             place_simulated_order(
                 action=signal["action"],
                 price=signal["price"],
                 quantity=quantity,
                 daily_loss=daily_loss,
-                estimated_trade_risk=estimated_trade_risk,
                 account=account,
             )
 

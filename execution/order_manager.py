@@ -11,16 +11,19 @@ _order_id_counter = count(1)
 # Store simulated orders while the program is running.
 simulated_orders = []
 
+# EUR/USD pip size. Ten pips equals 0.0010.
+PIP_SIZE = 0.0001
+GRID_SPACING_PIPS = 10
+
 
 def place_simulated_order(
     action: str,
     price: float,
     quantity: float,
     daily_loss: float,
-    estimated_trade_risk: float,
     account: Account,
 ) -> dict:
-    """Validate an order, check risk, and simulate its execution."""
+    """Validate an order, check its risk, and simulate its execution."""
 
     action = action.upper()
 
@@ -34,10 +37,20 @@ def place_simulated_order(
     if quantity <= 0:
         raise ValueError("Quantity must be greater than zero.")
 
-    # Ask the risk manager to evaluate the proposed trade.
+    # Calculate the stop-loss from the entry price and grid spacing.
+    stop_distance = GRID_SPACING_PIPS * PIP_SIZE
+
+    if action == "BUY":
+        stop_loss_price = price - stop_distance
+    else:
+        stop_loss_price = price + stop_distance
+
+    # Ask the risk manager to calculate the actual planned risk.
     approved = can_open_trade(
         daily_loss=daily_loss,
-        estimated_trade_risk=estimated_trade_risk,
+        entry_price=price,
+        stop_loss_price=stop_loss_price,
+        quantity=quantity,
         account_balance=account.balance,
     )
 
@@ -60,6 +73,7 @@ def place_simulated_order(
         "action": action,
         "price": price,
         "quantity": quantity,
+        "stop_loss": round(stop_loss_price, 5),
         "status": "SIMULATED" if approved else "REJECTED",
         "position_id": position_id,
         "timestamp": datetime.now(timezone.utc).isoformat(),
