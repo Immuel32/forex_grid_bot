@@ -11,6 +11,7 @@ class Position:
     action: str
     entry_price: float
     quantity: float
+    stop_loss_price: float | None = None
 
 
 @dataclass
@@ -37,8 +38,9 @@ def open_position(
     action: str,
     entry_price: float,
     quantity: float,
+    stop_loss_price: float | None = None,
 ) -> Position:
-    """Record a simulated position in the account."""
+    """Record a validated simulated position in the account."""
 
     action = action.upper()
 
@@ -51,18 +53,28 @@ def open_position(
     if quantity <= 0:
         raise ValueError("Quantity must be greater than zero.")
 
+    if stop_loss_price is not None:
+        if stop_loss_price <= 0:
+            raise ValueError("Stop-loss price must be greater than zero.")
+
+        if action == "BUY" and stop_loss_price >= entry_price:
+            raise ValueError("BUY stop-loss must be below the entry price.")
+
+        if action == "SELL" and stop_loss_price <= entry_price:
+            raise ValueError("SELL stop-loss must be above the entry price.")
+
     position = Position(
         position_id=account.next_position_id,
         action=action,
         entry_price=entry_price,
         quantity=quantity,
+        stop_loss_price=stop_loss_price,
     )
 
     account.open_positions.append(position)
     account.next_position_id += 1
 
     return position
-
 
 def calculate_position_pnl(
     position: Position,
@@ -93,7 +105,6 @@ def calculate_unrealized_pnl(
         for position in account.open_positions
     )
 
-
 def calculate_equity(
     account: Account,
     current_price: float,
@@ -104,7 +115,6 @@ def calculate_equity(
         account,
         current_price,
     )
-
 
 def close_position(
     account: Account,

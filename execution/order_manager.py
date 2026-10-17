@@ -47,12 +47,13 @@ def place_simulated_order(
 
     # Ask the risk manager to calculate the actual planned risk.
     approved = can_open_trade(
-        daily_loss=daily_loss,
-        entry_price=price,
-        stop_loss_price=stop_loss_price,
-        quantity=quantity,
-        account_balance=account.balance,
-    )
+    daily_loss=daily_loss,
+    entry_price=price,
+    stop_loss_price=stop_loss_price,
+    quantity=quantity,
+    account_balance=account.balance,
+    open_positions=account.open_positions,
+)
 
     position_id = None
 
@@ -63,6 +64,7 @@ def place_simulated_order(
             action=action,
             entry_price=price,
             quantity=quantity,
+            stop_loss_price=stop_loss_price,
         )
 
         position_id = position.position_id

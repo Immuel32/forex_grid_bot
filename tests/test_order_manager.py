@@ -133,3 +133,61 @@ def test_record_order_timestamp():
     )
 
     assert order["timestamp"].endswith("+00:00")
+
+def test_reject_order_when_combined_risk_exceeds_limit():
+    account = create_account(10.00)
+
+    # Open an existing position with $0.08 planned risk.
+    from portfolio.account_manager import open_position
+
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=80,
+        stop_loss_price=1.07900,
+    )
+
+    # The new order risks $0.03, making combined risk $0.11.
+    order = place_simulated_order(
+        action="BUY",
+        price=1.08000,
+        quantity=30,
+        daily_loss=0.02,
+        account=account,
+    )
+
+    # The $0.10 combined-risk limit must prevent this order.
+    assert order["status"] == "REJECTED"
+    assert order["position_id"] is None
+
+    # The rejected order must not create another position.
+    assert len(account.open_positions) == 1
+
+
+def test_accept_order_when_combined_risk_stays_within_limit():
+    account = create_account(10.00)
+
+    from portfolio.account_manager import open_position
+
+    # Existing position risks $0.04.
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=40,
+        stop_loss_price=1.07900,
+    )
+
+    # New order risks $0.04. Combined risk is $0.08.
+    order = place_simulated_order(
+        action="BUY",
+        price=1.08000,
+        quantity=40,
+        daily_loss=0.02,
+        account=account,
+    )
+
+    assert order["status"] == "SIMULATED"
+    assert order["position_id"] is not None
+    assert len(account.open_positions) == 2
