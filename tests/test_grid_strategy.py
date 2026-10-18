@@ -94,3 +94,40 @@ def test_generate_no_signals():
     )
 
     assert signals == []
+
+def test_crossing_when_price_lands_exactly_on_grid_level():
+    # A level counts as crossed when the current price lands on it.
+    result = detect_grid_crossing(
+        1.08050,
+        1.08000,
+        GRID_LEVELS,
+    )
+
+    assert result == [1.08000]
+
+
+def test_crossing_does_not_repeat_when_price_moves_away_from_level():
+    # A level at the previous price is not counted again.
+    result = detect_grid_crossing(
+        1.08000,
+        1.07950,
+        GRID_LEVELS,
+    )
+
+    assert result == []
+
+
+def test_crossing_multiple_levels_in_one_downward_move():
+    # Every crossed level should be returned, highest first.
+    result = detect_grid_crossing(
+        1.08150,
+        1.07750,
+        GRID_LEVELS,
+    )
+
+    assert result == [
+        1.08100,
+        1.08000,
+        1.07900,
+        1.07800,
+    ]

@@ -56,7 +56,7 @@ def detect_grid_crossing(
     current_price: float,
     grid_levels: list[float],
 ) -> list[float]:
-    """Return grid levels crossed between two consecutive prices."""
+    """Return grid levels reached or crossed between consecutive prices."""
 
     if previous_price <= 0 or current_price <= 0:
         raise ValueError("Prices must be greater than zero.")
@@ -64,17 +64,31 @@ def detect_grid_crossing(
     if not grid_levels:
         raise ValueError("Grid levels cannot be empty.")
 
-    # Find levels crossed while the price moved down or up.
-    crossed_levels = [
-        level
-        for level in grid_levels
-        if min(previous_price, current_price) < level
-        <= max(previous_price, current_price)
-    ]
+    if current_price < previous_price:
+        # Downward movement: include the destination, exclude the start.
+        crossed_levels = [
+            level
+            for level in grid_levels
+            if current_price <= level < previous_price
+        ]
 
-    # Downward movement: highest crossed level first.
-    # Upward movement: lowest crossed level first.
-    crossed_levels.sort(reverse=current_price < previous_price)
+        # Process the highest crossed level first.
+        crossed_levels.sort(reverse=True)
+
+    elif current_price > previous_price:
+        # Upward movement: exclude the start, include the destination.
+        crossed_levels = [
+            level
+            for level in grid_levels
+            if previous_price < level <= current_price
+        ]
+
+        # Process the lowest crossed level first.
+        crossed_levels.sort()
+
+    else:
+        # No price movement means no crossing.
+        crossed_levels = []
 
     return crossed_levels
 

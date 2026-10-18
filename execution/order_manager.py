@@ -3,7 +3,7 @@ from itertools import count
 
 from portfolio.account_manager import Account, open_position
 from risk.risk_manager import can_open_trade
-
+from config.settings import INITIAL_BALANCE
 
 # Generate a unique ID for each simulated order.
 _order_id_counter = count(1)
@@ -22,6 +22,7 @@ def place_simulated_order(
     quantity: float,
     daily_loss: float,
     account: Account,
+    starting_balance: float = INITIAL_BALANCE,
 ) -> dict:
     """Validate an order, check its risk, and simulate its execution."""
 
@@ -47,13 +48,14 @@ def place_simulated_order(
 
     # Ask the risk manager to calculate the actual planned risk.
     approved = can_open_trade(
-    daily_loss=daily_loss,
-    entry_price=price,
-    stop_loss_price=stop_loss_price,
-    quantity=quantity,
-    account_balance=account.balance,
-    open_positions=account.open_positions,
-)
+        daily_loss=daily_loss,
+        entry_price=price,
+        stop_loss_price=stop_loss_price,
+        quantity=quantity,
+        starting_balance=starting_balance,
+        account_balance=account.balance,
+        open_positions=account.open_positions,
+    )
 
     position_id = None
 
