@@ -131,3 +131,33 @@ def test_crossing_multiple_levels_in_one_downward_move():
         1.07900,
         1.07800,
     ]
+
+@pytest.mark.parametrize(
+    "invalid_price",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ],
+)
+@pytest.mark.parametrize(
+    "price_position",
+    ["previous_price", "current_price"],
+)
+def test_reject_non_finite_prices(invalid_price, price_position):
+    # Start with valid prices.
+    prices = {
+        "previous_price": 1.08050,
+        "current_price": 1.07850,
+    }
+
+    # Replace one price with NaN or infinity.
+    prices[price_position] = invalid_price
+
+    # The strategy should reject invalid prices clearly.
+    with pytest.raises(ValueError):
+        detect_grid_crossing(
+            prices["previous_price"],
+            prices["current_price"],
+            GRID_LEVELS,
+        )

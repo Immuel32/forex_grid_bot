@@ -1,5 +1,6 @@
-from dataclasses import dataclass
+import math
 
+from dataclasses import dataclass
 
 @dataclass
 class GridSettings:
@@ -58,6 +59,11 @@ def detect_grid_crossing(
 ) -> list[float]:
     """Return grid levels reached or crossed between consecutive prices."""
 
+    # Reject NaN and infinity before comparing prices.
+    if not math.isfinite(previous_price) or not math.isfinite(current_price):
+        raise ValueError("Prices must be finite numbers.")
+
+    # Both prices must be positive.
     if previous_price <= 0 or current_price <= 0:
         raise ValueError("Prices must be greater than zero.")
 
