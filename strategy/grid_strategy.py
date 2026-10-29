@@ -15,14 +15,31 @@ def calculate_grid_levels(
 ) -> list[float]:
     """Calculate grid prices above and below a reference price."""
 
-    if center_price <= 0:
-        raise ValueError("Center price must be greater than zero.")
+    # The center price must be finite and greater than zero.
+    if not math.isfinite(center_price) or center_price <= 0:
+        raise ValueError(
+            "Center price must be a finite number greater than zero."
+        )
 
-    if settings.grid_spacing_pips <= 0:
-        raise ValueError("Grid spacing must be greater than zero.")
+    # Grid spacing must be finite and greater than zero.
+    if (
+        not math.isfinite(settings.grid_spacing_pips)
+        or settings.grid_spacing_pips <= 0
+    ):
+        raise ValueError(
+            "Grid spacing must be a finite number greater than zero."
+        )
 
-    if settings.number_of_levels < 1:
-        raise ValueError("Number of levels must be at least one.")
+    # The number of levels must be a positive integer.
+    # Reject booleans too, because bool is a subclass of int in Python.
+    if (
+        isinstance(settings.number_of_levels, bool)
+        or not isinstance(settings.number_of_levels, int)
+        or settings.number_of_levels < 1
+    ):
+        raise ValueError(
+            "Number of levels must be a positive integer."
+        )
 
     # For conventional EUR/USD pricing, one pip is 0.0001.
     pip_size = 0.0001

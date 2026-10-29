@@ -3,6 +3,9 @@ import pytest
 from strategy.grid_strategy import detect_grid_crossing
 from strategy.grid_strategy import generate_grid_signals
 from strategy.grid_strategy import find_nearest_grid_level
+from strategy.grid_strategy import calculate_grid_levels
+from strategy.grid_strategy import GridSettings
+
 
 GRID_LEVELS = [
     1.07700,
@@ -192,3 +195,64 @@ def test_find_nearest_rejects_invalid_grid_levels(invalid_level):
             1.07900,
             grid_levels,
         )
+
+@pytest.mark.parametrize(
+    "invalid_price",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ],
+)
+def test_calculate_grid_levels_rejects_non_finite_center_price(
+    invalid_price,
+):
+    # The center price must be finite and positive.
+    with pytest.raises(ValueError):
+        calculate_grid_levels(
+            invalid_price,
+            GridSettings(),
+        )
+
+@pytest.mark.parametrize(
+    "invalid_spacing",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        0,
+        -1,
+    ],
+)
+def test_calculate_grid_levels_rejects_invalid_spacing(
+    invalid_spacing,
+):
+    # Grid spacing must be finite and greater than zero.
+    settings = GridSettings(
+        grid_spacing_pips=invalid_spacing,
+        number_of_levels=3,
+    )
+
+    with pytest.raises(ValueError):
+        calculate_grid_levels(1.08000, settings)
+
+
+@pytest.mark.parametrize(
+    "invalid_levels",
+    [
+        0,
+        -1,
+        1.5,
+    ],
+)
+def test_calculate_grid_levels_rejects_invalid_level_count(
+    invalid_levels,
+):
+    # The number of grid levels must be a positive whole number.
+    settings = GridSettings(
+        grid_spacing_pips=10,
+        number_of_levels=invalid_levels,
+    )
+
+    with pytest.raises(ValueError):
+        calculate_grid_levels(1.08000, settings)
