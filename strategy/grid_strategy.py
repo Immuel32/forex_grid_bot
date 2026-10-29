@@ -37,20 +37,36 @@ def calculate_grid_levels(
 
     return levels
 
-
 def find_nearest_grid_level(
     current_price: float,
     grid_levels: list[float],
 ) -> float:
     """Return the grid level closest to the current price."""
 
+    # Reject NaN and infinity in the current price.
+    if not math.isfinite(current_price):
+        raise ValueError("Current price must be a finite number.")
+
+    # The current price must also be positive.
     if current_price <= 0:
         raise ValueError("Current price must be greater than zero.")
 
+    # A grid must contain at least one level.
     if not grid_levels:
         raise ValueError("Grid levels cannot be empty.")
 
-    return min(grid_levels, key=lambda level: abs(level - current_price))
+    # Reject invalid or non-positive grid levels.
+    for level in grid_levels:
+        if not math.isfinite(level) or level <= 0:
+            raise ValueError(
+                "Grid levels must be finite, positive numbers."
+            )
+
+    # Return the level closest to the current price.
+    return min(
+        grid_levels,
+        key=lambda level: abs(level - current_price),
+    )
 
 def detect_grid_crossing(
     previous_price: float,

@@ -2,7 +2,7 @@ import pytest
 
 from strategy.grid_strategy import detect_grid_crossing
 from strategy.grid_strategy import generate_grid_signals
-
+from strategy.grid_strategy import find_nearest_grid_level
 
 GRID_LEVELS = [
     1.07700,
@@ -11,7 +11,6 @@ GRID_LEVELS = [
     1.08000,
     1.08100,
 ]
-
 
 def test_detect_downward_crossing():
     result = detect_grid_crossing(
@@ -22,7 +21,6 @@ def test_detect_downward_crossing():
 
     assert result == [1.08000, 1.07900]
 
-
 def test_detect_upward_crossing():
     result = detect_grid_crossing(
         1.07850,
@@ -31,7 +29,6 @@ def test_detect_upward_crossing():
     )
 
     assert result == [1.07900, 1.08000]
-
 
 def test_no_grid_crossing():
     result = detect_grid_crossing(
@@ -42,7 +39,6 @@ def test_no_grid_crossing():
 
     assert result == []
 
-
 def test_reject_invalid_price():
     with pytest.raises(ValueError):
         detect_grid_crossing(
@@ -50,7 +46,6 @@ def test_reject_invalid_price():
             1.08000,
             GRID_LEVELS,
         )
-
 
 def test_reject_empty_grid():
     with pytest.raises(ValueError):
@@ -72,7 +67,6 @@ def test_generate_buy_signals():
         {"action": "BUY", "price": 1.07900},
     ]
 
-
 def test_generate_sell_signals():
     signals = generate_grid_signals(
         1.07850,
@@ -84,7 +78,6 @@ def test_generate_sell_signals():
         {"action": "SELL", "price": 1.07900},
         {"action": "SELL", "price": 1.08000},
     ]
-
 
 def test_generate_no_signals():
     signals = generate_grid_signals(
@@ -105,7 +98,6 @@ def test_crossing_when_price_lands_exactly_on_grid_level():
 
     assert result == [1.08000]
 
-
 def test_crossing_does_not_repeat_when_price_moves_away_from_level():
     # A level at the previous price is not counted again.
     result = detect_grid_crossing(
@@ -115,7 +107,6 @@ def test_crossing_does_not_repeat_when_price_moves_away_from_level():
     )
 
     assert result == []
-
 
 def test_crossing_multiple_levels_in_one_downward_move():
     # Every crossed level should be returned, highest first.
@@ -144,6 +135,7 @@ def test_crossing_multiple_levels_in_one_downward_move():
     "price_position",
     ["previous_price", "current_price"],
 )
+
 def test_reject_non_finite_prices(invalid_price, price_position):
     # Start with valid prices.
     prices = {
@@ -160,4 +152,43 @@ def test_reject_non_finite_prices(invalid_price, price_position):
             prices["previous_price"],
             prices["current_price"],
             GRID_LEVELS,
+        )
+
+@pytest.mark.parametrize(
+    "invalid_price",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ],
+)
+
+def test_find_nearest_rejects_non_finite_current_price(invalid_price):
+    # The current price must be a finite, positive number.
+    with pytest.raises(ValueError):
+        find_nearest_grid_level(
+            invalid_price,
+            GRID_LEVELS,
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_level",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        0,
+        -1,
+    ],
+)
+
+def test_find_nearest_rejects_invalid_grid_levels(invalid_level):
+    # A grid containing any invalid level should be rejected.
+    grid_levels = [1.07800, invalid_level, 1.08000]
+
+    with pytest.raises(ValueError):
+        find_nearest_grid_level(
+            1.07900,
+            grid_levels,
         )
