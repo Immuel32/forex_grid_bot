@@ -278,3 +278,14 @@ def test_calculate_grid_levels_rejects_invalid_level_count(
 
     with pytest.raises(ValueError):
         calculate_grid_levels(1.08000, settings)
+
+def test_calculate_grid_levels_rejects_duplicate_prices():
+    # Very small spacing can cause different levels
+    # to round to the same five-decimal price.
+    settings = GridSettings(
+        grid_spacing_pips=0.01,
+        number_of_levels=2,
+    )
+
+    with pytest.raises(ValueError):
+        calculate_grid_levels(1.08000, settings)

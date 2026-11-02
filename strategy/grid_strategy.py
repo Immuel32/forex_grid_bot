@@ -51,6 +51,11 @@ def calculate_grid_levels(
         for i in range(-settings.number_of_levels,
                        settings.number_of_levels + 1)
     ]
+    # Ensure rounding has not created duplicate grid prices.
+    if len(levels) != len(set(levels)):
+        raise ValueError(
+            "Grid spacing is too small to produce unique price levels."
+        )
 
     return levels
 
