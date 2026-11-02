@@ -103,6 +103,13 @@ def detect_grid_crossing(
     if not grid_levels:
         raise ValueError("Grid levels cannot be empty.")
 
+    # Reject invalid or non-positive grid levels.
+    for level in grid_levels:
+        if not math.isfinite(level) or level <= 0:
+            raise ValueError(
+              "Grid levels must be finite, positive numbers."
+        )
+
     if current_price < previous_price:
         # Downward movement: include the destination, exclude the start.
         crossed_levels = [

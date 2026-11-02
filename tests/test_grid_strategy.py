@@ -58,6 +58,27 @@ def test_reject_empty_grid():
             [],
         )
 
+@pytest.mark.parametrize(
+    "invalid_level",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        0,
+        -1,
+    ],
+)
+def test_detect_crossing_rejects_invalid_grid_levels(invalid_level):
+    # A grid containing any invalid level should be rejected.
+    grid_levels = [1.07800, invalid_level, 1.08000]
+
+    with pytest.raises(ValueError):
+        detect_grid_crossing(
+            1.08050,
+            1.07850,
+            grid_levels,
+        )
+
 def test_generate_buy_signals():
     signals = generate_grid_signals(
         1.08050,
@@ -224,6 +245,7 @@ def test_calculate_grid_levels_rejects_non_finite_center_price(
         -1,
     ],
 )
+
 def test_calculate_grid_levels_rejects_invalid_spacing(
     invalid_spacing,
 ):
