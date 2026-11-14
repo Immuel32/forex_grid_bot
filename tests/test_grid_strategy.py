@@ -1,5 +1,8 @@
+from decimal import Decimal
+
 import pytest
 
+from config.instrument import InstrumentSpec
 from strategy.grid_strategy import detect_grid_crossing
 from strategy.grid_strategy import generate_grid_signals
 from strategy.grid_strategy import find_nearest_grid_level
@@ -289,3 +292,141 @@ def test_calculate_grid_levels_rejects_duplicate_prices():
 
     with pytest.raises(ValueError):
         calculate_grid_levels(1.08000, settings)
+
+
+def make_eurusd_4dp_spec():
+    return InstrumentSpec(
+        symbol="EURUSD",
+        pip_size=Decimal("0.0001"),
+        tick_size=Decimal("0.0001"),
+        price_digits=4,
+    )
+
+
+def test_calculate_grid_levels_default_spec_is_five_digit():
+    levels = calculate_grid_levels(1.08000, GridSettings())
+    assert levels == [
+        1.07700,
+        1.07800,
+        1.07900,
+        1.08000,
+        1.08100,
+        1.08200,
+        1.08300,
+    ]
+
+
+def test_calculate_grid_levels_with_five_digit_spec():
+    spec_5dp = InstrumentSpec(
+        symbol="EURUSD",
+        pip_size=Decimal("0.0001"),
+        tick_size=Decimal("0.00001"),
+        price_digits=5,
+    )
+    levels = calculate_grid_levels(1.08000, GridSettings(), spec_5dp)
+    assert levels == [
+        1.07700,
+        1.07800,
+        1.07900,
+        1.08000,
+        1.08100,
+        1.08200,
+        1.08300,
+    ]
+
+
+def test_calculate_grid_levels_with_four_digit_spec_same_pip_size():
+    spec_4dp = make_eurusd_4dp_spec()
+    settings = GridSettings(grid_spacing_pips=10, number_of_levels=1)
+    levels = calculate_grid_levels(1.0800, settings, spec_4dp)
+    # 10 pips = 0.0010 at pip_size 0.0001 even for 4-digit quotes.
+    assert levels == [1.0790, 1.0800, 1.0810]
+
+
+def test_calculate_grid_levels_four_digit_normalization_and_rounding():
+    spec_4dp = make_eurusd_4dp_spec()
+    settings = GridSettings(grid_spacing_pips=10, number_of_levels=1)
+    # Center requires normalization to 4-digit tick grid.
+    levels = calculate_grid_levels(1.08004, settings, spec_4dp)
+    assert levels == [1.0790, 1.0800, 1.0810]
+
+
+def test_calculate_grid_levels_rejects_duplicates_after_four_digit_normalization():
+    spec_4dp = make_eurusd_4dp_spec()
+    # 0.5 pips = 0.00005, which collapses on a 0.0001 tick/4dp grid.
+    settings = GridSettings(grid_spacing_pips=0.5, number_of_levels=2)
+    with pytest.raises(ValueError, match="unique price levels"):
+        calculate_grid_levels(1.0800, settings, spec_4dp)
+
+
+def test_calculate_grid_levels_four_digit_exact_tick_boundary_rounding():
+    spec_4dp = make_eurusd_4dp_spec()
+    # 1.08005 is an exact half-tick boundary at 4-dp; ROUND_HALF_UP -> 1.0801.
+    levels = calculate_grid_levels(
+        1.08005,
+        GridSettings(grid_spacing_pips=10, number_of_levels=1),
+        spec_4dp,
+    )
+    assert levels == [1.0791, 1.0801, 1.0811]
+
+
+def test_calculate_grid_levels_five_digit_exact_tick_boundary_rounding():
+    spec_5dp = InstrumentSpec(
+        symbol="EURUSD",
+        pip_size=Decimal("0.0001"),
+        tick_size=Decimal("0.00001"),
+        price_digits=5,
+    )
+    # 1.234565 is an exact half-tick boundary at 5-dp; ROUND_HALF_UP -> 1.23457.
+    levels = calculate_grid_levels(
+        1.234565,
+        GridSettings(grid_spacing_pips=10, number_of_levels=1),
+        spec_5dp,
+    )
+    assert levels == [1.23357, 1.23457, 1.23557]
+
+
+def test_calculate_grid_levels_multiple_levels_avoid_float_boundary_errors():
+    spec_5dp = InstrumentSpec(
+        symbol="EURUSD",
+        pip_size=Decimal("0.0001"),
+        tick_size=Decimal("0.00001"),
+        price_digits=5,
+    )
+    # Previous float path: center + i*spacing for i=1 (0.2 pips above 1.000025)
+    # yields 1.0000449999999999, which normalizes incorrectly to 1.00004 under
+    # ROUND_HALF_UP. Decimal math must keep the boundary level correct.
+    levels = calculate_grid_levels(
+        1.000025,
+        GridSettings(grid_spacing_pips=0.2, number_of_levels=1),
+        spec_5dp,
+    )
+    assert levels == [1.00001, 1.00003, 1.00005]
+
+
+def test_calculate_grid_levels_rejects_zero_or_negative_levels():
+    spec_5dp = InstrumentSpec(
+        symbol="EURUSD",
+        pip_size=Decimal("0.0001"),
+        tick_size=Decimal("0.00001"),
+        price_digits=5,
+    )
+    with pytest.raises(ValueError, match="Grid levels must be greater than zero"):
+        calculate_grid_levels(
+            1.00000,
+            GridSettings(grid_spacing_pips=10, number_of_levels=1000),
+            spec_5dp,
+        )
+
+
+def test_calculate_grid_levels_allows_configuration_with_positive_lowest_level():
+    spec_4dp = make_eurusd_4dp_spec()
+    levels = calculate_grid_levels(
+        1.0000,
+        GridSettings(grid_spacing_pips=10, number_of_levels=99),
+        spec_4dp,
+    )
+    assert len(levels) == 199
+    assert levels[0] == pytest.approx(0.9010)
+    assert levels[-1] == pytest.approx(1.0990)
+    assert all(level > 0 for level in levels)

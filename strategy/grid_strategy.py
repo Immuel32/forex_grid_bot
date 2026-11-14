@@ -1,6 +1,15 @@
 import math
-
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_UP, localcontext
+
+from config.instrument import EURUSD_SPEC, InstrumentSpec
+
+
+def _to_decimal(value) -> Decimal:
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value))
+
 
 @dataclass
 class GridSettings:
@@ -12,6 +21,7 @@ class GridSettings:
 def calculate_grid_levels(
     center_price: float,
     settings: GridSettings,
+    instrument: InstrumentSpec = EURUSD_SPEC,
 ) -> list[float]:
     """Calculate grid prices above and below a reference price."""
 
@@ -41,17 +51,27 @@ def calculate_grid_levels(
             "Number of levels must be a positive integer."
         )
 
-    # For conventional EUR/USD pricing, one pip is 0.0001.
-    pip_size = 0.0001
-    spacing = settings.grid_spacing_pips * pip_size
+    center_dec = _to_decimal(center_price)
+    pip_spacing = _to_decimal(settings.grid_spacing_pips) * instrument.pip_size
+    tick = instrument.tick_size
+    quant = Decimal("1").scaleb(-instrument.price_digits)
 
-    # Generate levels below and above the reference price.
-    levels = [
-        round(center_price + (i * spacing), 5)
-        for i in range(-settings.number_of_levels,
-                       settings.number_of_levels + 1)
-    ]
-    # Ensure rounding has not created duplicate grid prices.
+    # Generate levels below and above the reference price using Decimal arithmetic.
+    levels = []
+    with localcontext() as ctx:
+        ctx.prec = 28
+        ctx.rounding = ROUND_HALF_UP
+        for i in range(-settings.number_of_levels, settings.number_of_levels + 1):
+            raw = center_dec + (Decimal(i) * pip_spacing)
+            ticks = (raw / tick).to_integral_value(rounding=ROUND_HALF_UP)
+            normalized = (ticks * tick).quantize(quant, rounding=ROUND_HALF_UP)
+            levels.append(float(normalized))
+
+    # Reject any generated level that is zero or negative.
+    if any(level <= 0 for level in levels):
+        raise ValueError("Grid levels must be greater than zero.")
+
+    # Ensure rounding/normalization has not created duplicate grid prices.
     if len(levels) != len(set(levels)):
         raise ValueError(
             "Grid spacing is too small to produce unique price levels."
