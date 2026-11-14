@@ -1,34 +1,49 @@
+import math
+from decimal import Decimal, localcontext
+
+from config.instrument import EURUSD_SPEC, InstrumentSpec, normalize_price
 from portfolio.account_manager import Account, close_position
 
 def calculate_exit_prices(
     action: str,
     entry_price: float,
     grid_spacing_pips: float,
+    instrument: InstrumentSpec = EURUSD_SPEC,
 ) -> dict:
     """Calculate take-profit and stop-loss prices for a grid trade."""
 
     if action not in ("BUY", "SELL"):
         raise ValueError("Action must be BUY or SELL.")
 
-    if entry_price <= 0:
-        raise ValueError("Entry price must be greater than zero.")
+    if not math.isfinite(entry_price) or entry_price <= 0:
+        raise ValueError("Entry price must be a finite number greater than zero.")
 
-    if grid_spacing_pips <= 0:
-        raise ValueError("Grid spacing must be greater than zero.")
+    if not math.isfinite(grid_spacing_pips) or grid_spacing_pips <= 0:
+        raise ValueError("Grid spacing must be a finite number greater than zero.")
 
-    # One pip in conventional EUR/USD pricing is 0.0001.
-    spacing = grid_spacing_pips * 0.0001
+    entry_dec = Decimal(str(entry_price))
+    pips_dec = Decimal(str(grid_spacing_pips))
 
-    if action == "BUY":
-        take_profit = entry_price + spacing
-        stop_loss = entry_price - spacing
-    else:
-        take_profit = entry_price - spacing
-        stop_loss = entry_price + spacing
+    with localcontext() as ctx:
+        ctx.prec = 28
+        spacing = pips_dec * instrument.pip_size
+
+        if action == "BUY":
+            take_profit = entry_dec + spacing
+            stop_loss = entry_dec - spacing
+        else:
+            take_profit = entry_dec - spacing
+            stop_loss = entry_dec + spacing
+
+    take_profit = normalize_price(take_profit, instrument)
+    stop_loss = normalize_price(stop_loss, instrument)
+
+    if take_profit <= 0 or stop_loss <= 0:
+        raise ValueError("Exit prices must be greater than zero.")
 
     return {
-        "take_profit": round(take_profit, 5),
-        "stop_loss": round(stop_loss, 5),
+        "take_profit": take_profit,
+        "stop_loss": stop_loss,
     }
 
 def check_exit_trigger(
