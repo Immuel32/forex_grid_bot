@@ -1,9 +1,12 @@
+import math
 from datetime import datetime, timezone
+from decimal import Decimal
 from itertools import count
 
+from config.instrument import EURUSD_SPEC, InstrumentSpec, normalize_price
+from config.settings import INITIAL_BALANCE
 from portfolio.account_manager import Account, open_position
 from risk.risk_manager import can_open_trade
-from config.settings import INITIAL_BALANCE
 
 # Generate a unique ID for each simulated order.
 _order_id_counter = count(1)
@@ -23,6 +26,8 @@ def place_simulated_order(
     daily_loss: float,
     account: Account,
     starting_balance: float = INITIAL_BALANCE,
+    instrument: InstrumentSpec = EURUSD_SPEC,
+    grid_spacing_pips: float = GRID_SPACING_PIPS,
 ) -> dict:
     """Validate an order, check its risk, and simulate its execution."""
 
@@ -38,13 +43,22 @@ def place_simulated_order(
     if quantity <= 0:
         raise ValueError("Quantity must be greater than zero.")
 
+    if not math.isfinite(grid_spacing_pips) or grid_spacing_pips <= 0:
+        raise ValueError("Grid spacing must be a finite number greater than zero.")
+
     # Calculate the stop-loss from the entry price and grid spacing.
-    stop_distance = GRID_SPACING_PIPS * PIP_SIZE
+    stop_distance = Decimal(str(grid_spacing_pips)) * instrument.pip_size
+    price_dec = Decimal(str(price))
 
     if action == "BUY":
-        stop_loss_price = price - stop_distance
+        raw_stop_loss = price_dec - stop_distance
     else:
-        stop_loss_price = price + stop_distance
+        raw_stop_loss = price_dec + stop_distance
+
+    stop_loss_price = normalize_price(raw_stop_loss, instrument)
+
+    if stop_loss_price <= 0:
+        raise ValueError("Stop-loss price must be greater than zero.")
 
     # Ask the risk manager to calculate the actual planned risk.
     approved = can_open_trade(
@@ -77,7 +91,7 @@ def place_simulated_order(
         "action": action,
         "price": price,
         "quantity": quantity,
-        "stop_loss": round(stop_loss_price, 5),
+        "stop_loss": stop_loss_price,
         "status": "SIMULATED" if approved else "REJECTED",
         "position_id": position_id,
         "timestamp": datetime.now(timezone.utc).isoformat(),

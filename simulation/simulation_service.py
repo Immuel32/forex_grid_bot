@@ -1,3 +1,4 @@
+from config.instrument import EURUSD_SPEC, InstrumentSpec
 from config.settings import INITIAL_BALANCE
 from market.data_service import load_market_data
 from portfolio.account_manager import create_account
@@ -21,6 +22,7 @@ def run_simulation(
     quantity: float = 50,
     daily_loss: float = 0.0,
     initial_balance: float = INITIAL_BALANCE,
+    instrument: InstrumentSpec = EURUSD_SPEC,
 ) -> dict:
     """Run the grid strategy against historical candle data."""
 
@@ -54,6 +56,7 @@ def run_simulation(
     grid_levels = calculate_grid_levels(
         center_price=first_price,
         settings=grid_settings,
+        instrument=instrument,
     )
 
     # Track only orders created during this simulation.
@@ -87,6 +90,7 @@ def run_simulation(
                 action=position.action,
                 entry_price=position.entry_price,
                 grid_spacing_pips=grid_settings.grid_spacing_pips,
+                instrument=instrument,
             )
 
             # Use the position's recorded stop-loss.
@@ -141,6 +145,8 @@ def run_simulation(
                 daily_loss=current_daily_loss,
                 account=account,
                 starting_balance=initial_balance,
+                instrument=instrument,
+                grid_spacing_pips=grid_settings.grid_spacing_pips,
             )
 
     # Include only orders created during this simulation.
