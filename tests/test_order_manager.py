@@ -152,16 +152,23 @@ def test_reject_order_when_combined_risk_exceeds_limit():
         stop_loss_price=1.07900,
     )
 
-    # The new order risks $0.03, making combined risk $0.11.
+    # New order targets a different, unoccupied grid level: per-trade risk is
+    # $0.03 (within $0.05 limit) but projected combined open risk is $0.11,
+    # exceeding the $0.10 total open-risk limit.
+    assert not any(
+        p.entry_price == pytest.approx(1.08100)
+        for p in account.open_positions
+    )
     order = place_simulated_order(
         action="BUY",
-        price=1.08000,
+        price=1.08100,
         quantity=30,
         daily_loss=0.02,
         account=account,
     )
 
-    # The $0.10 combined-risk limit must prevent this order.
+    # Rejected by combined open-risk (not level occupancy): level was free and
+    # the individual trade risk is within the per-trade limit.
     assert order["status"] == "REJECTED"
     assert order["position_id"] is None
 
@@ -174,16 +181,16 @@ def test_accept_order_when_combined_risk_stays_within_limit():
 
     from portfolio.account_manager import open_position
 
-    # Existing position risks $0.04.
+    # Existing position risks $0.04 at a different grid level.
     open_position(
         account=account,
         action="BUY",
-        entry_price=1.08000,
+        entry_price=1.08100,
         quantity=40,
-        stop_loss_price=1.07900,
+        stop_loss_price=1.08000,
     )
 
-    # New order risks $0.04. Combined risk is $0.08.
+    # New order risks $0.04 at another unoccupied level. Combined risk is $0.08.
     order = place_simulated_order(
         action="BUY",
         price=1.08000,

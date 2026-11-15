@@ -199,3 +199,293 @@ def test_simulation_default_eurusd_outcomes_unchanged(sample_market_file):
     assert result["signals"][0]["price"] == pytest.approx(1.07950)
     assert result["orders"][0]["status"] == "SIMULATED"
     assert result["orders"][0]["stop_loss"] == pytest.approx(1.07850)
+
+
+def test_grid_level_with_open_position_cannot_open_another_position(tmp_path):
+    # 1.08000 center. Price moves down crossing 1.07900, then up crossing it again
+    # while the 1.07900 BUY position remains open (no TP/SL hit). The same level
+    # must not open another position while occupied.
+    data = pd.DataFrame({
+        "time": [
+            "2026-10-12T10:00:00Z",
+            "2026-10-12T10:05:00Z",
+            "2026-10-12T10:10:00Z",
+        ],
+        "open":  [1.0800, 1.0800, 1.0785],
+        "high":  [1.0801, 1.0801, 1.0796],
+        "low":   [1.0799, 1.0784, 1.0784],
+        "close": [1.0800, 1.0785, 1.0795],
+        "volume": [100, 120, 110],
+    })
+
+    file_path = tmp_path / "same_level_revisit.csv"
+    data.to_csv(file_path, index=False)
+
+    result = run_simulation(str(file_path))
+
+    level_1079_orders = [
+        o for o in result["orders"]
+        if o["price"] == pytest.approx(1.0790)
+    ]
+
+    # Initial fill opens the level; revisit while still open must be rejected.
+    assert len(level_1079_orders) == 2
+    assert level_1079_orders[0]["action"] == "BUY"
+    assert level_1079_orders[0]["status"] == "SIMULATED"
+    assert level_1079_orders[0]["position_id"] is not None
+    assert level_1079_orders[1]["action"] == "SELL"
+    assert level_1079_orders[1]["status"] == "REJECTED"
+    assert level_1079_orders[1]["position_id"] is None
+
+    open_entry_prices = [p.entry_price for p in result["account"].open_positions]
+    assert sum(p == pytest.approx(1.0790) for p in open_entry_prices) == 1
+
+
+def test_different_grid_level_can_open_position_while_other_level_occupied(tmp_path):
+    # One candle crosses multiple levels downward: both levels receive signals and
+    # each unoccupied level can open (occupancy is per level, not global).
+    data = pd.DataFrame({
+        "time": [
+            "2026-10-12T10:00:00Z",
+            "2026-10-12T10:05:00Z",
+        ],
+        "open":  [1.0800, 1.0800],
+        "high":  [1.0801, 1.0801],
+        "low":   [1.0799, 1.0774],
+        "close": [1.0800, 1.0775],
+        "volume": [100, 120],
+    })
+
+    file_path = tmp_path / "different_level_open.csv"
+    data.to_csv(file_path, index=False)
+
+    result = run_simulation(str(file_path))
+
+    level_1079_orders = [o for o in result["orders"] if o["price"] == pytest.approx(1.0790)]
+    level_1078_orders = [o for o in result["orders"] if o["price"] == pytest.approx(1.0780)]
+
+    assert level_1079_orders and level_1079_orders[0]["status"] == "SIMULATED"
+    assert level_1078_orders and level_1078_orders[0]["status"] == "SIMULATED"
+
+    open_entry_prices = [p.entry_price for p in result["account"].open_positions]
+    assert sum(p == pytest.approx(1.0790) for p in open_entry_prices) == 1
+    assert sum(p == pytest.approx(1.0780) for p in open_entry_prices) == 1
+
+
+def test_grid_level_becomes_eligible_again_after_position_closes(tmp_path):
+    # Level 1.07900 opens and exits at take-profit, then is crossed again later.
+    # The reopened position must be allowed because the prior one is closed.
+    data = pd.DataFrame({
+        "time": [
+            "2026-10-12T10:00:00Z",
+            "2026-10-12T10:05:00Z",
+            "2026-10-12T10:10:00Z",
+            "2026-10-12T10:15:00Z",
+        ],
+        "open":  [1.0800, 1.0800, 1.0790, 1.0800],
+        "high":  [1.0801, 1.0801, 1.0805, 1.0801],
+        "low":   [1.0799, 1.0789, 1.0789, 1.0789],
+        "close": [1.0800, 1.0790, 1.0800, 1.0790],
+        "volume": [100, 120, 110, 130],
+    })
+
+    file_path = tmp_path / "level_reopen_after_close.csv"
+    data.to_csv(file_path, index=False)
+
+    result = run_simulation(str(file_path))
+
+    level_1079_orders = [
+        o for o in result["orders"]
+        if o["price"] == pytest.approx(1.0790)
+    ]
+
+    assert len(level_1079_orders) == 2
+    assert all(o["status"] == "SIMULATED" for o in level_1079_orders)
+    assert all(o["position_id"] is not None for o in level_1079_orders)
+
+    closed_level_1079 = [
+        p for p in result["account"].closed_positions
+        if p["entry_price"] == pytest.approx(1.0790)
+    ]
+    open_level_1079 = [
+        p for p in result["account"].open_positions
+        if p.entry_price == pytest.approx(1.0790)
+    ]
+    assert len(closed_level_1079) == 1
+    assert len(open_level_1079) == 1
+
+
+def test_rejected_order_does_not_occupy_grid_level():
+    # Deterministic two-blocker sequence using existing risk controls and
+    # simulation components (test-only; no production changes).
+    # Blocker A: SELL 1.08100 qty 40 ($0.04). Blocker B: SELL 1.08200 qty 40 ($0.04).
+    # Target:    BUY  1.07900 qty 30 ($0.03). Per-trade/daily limits OK; combined
+    # open-risk with both blockers open = $0.11 > $0.10 => target rejected.
+    from execution.order_manager import place_simulated_order
+    from portfolio.account_manager import create_account
+    from backtesting.backtest_engine import calculate_exit_prices, manage_position_exit
+    from config.settings import INITIAL_BALANCE
+
+    account = create_account(INITIAL_BALANCE)
+    starting_balance = INITIAL_BALANCE
+
+    # 1) Open two blocker positions at different grid levels.
+    blocker_a = place_simulated_order(
+        action="SELL",
+        price=1.08100,
+        quantity=40,
+        daily_loss=0.0,
+        account=account,
+        starting_balance=starting_balance,
+        grid_spacing_pips=10,
+    )
+    blocker_b = place_simulated_order(
+        action="SELL",
+        price=1.08200,
+        quantity=40,
+        daily_loss=0.0,
+        account=account,
+        starting_balance=starting_balance,
+        grid_spacing_pips=10,
+    )
+    assert blocker_a["status"] == "SIMULATED"
+    assert blocker_b["status"] == "SIMULATED"
+
+    # 2) Target level rejection while blockers remain open.
+    # Candle range chosen to NOT hit blocker exits before rejection:
+    # SELL 1.08100 TP=1.08000/SL=1.08200, SELL 1.08200 TP=1.08100/SL=1.08300.
+    # high=1.08150 < 1.08200, low=1.08110 > 1.08100 => neither TP nor SL touched.
+    exits_before_rejection = [
+        manage_position_exit(
+            account=account,
+            position_id=pos.position_id,
+            **calculate_exit_prices(pos.action, pos.entry_price, 10),
+            candle_high=1.08150,
+            candle_low=1.08110,
+        )
+        for pos in list(account.open_positions)
+    ]
+    assert all(e is None for e in exits_before_rejection)
+    open_entry_prices = sorted(p.entry_price for p in account.open_positions)
+    assert open_entry_prices == pytest.approx([1.08100, 1.08200])
+
+    target_rejected = place_simulated_order(
+        action="BUY",
+        price=1.07900,
+        quantity=30,
+        daily_loss=0.0,
+        account=account,
+        starting_balance=starting_balance,
+        grid_spacing_pips=10,
+    )
+    # Specifically combined open-risk: per-trade $0.03 and daily 0 are within limits,
+    # but projected combined open risk 0.04 + 0.04 + 0.03 = 0.11 > 0.10.
+    assert target_rejected["status"] == "REJECTED"
+    assert target_rejected["position_id"] is None
+    assert not any(p.entry_price == pytest.approx(1.07900) for p in account.open_positions)
+
+    # 3) Both blockers still open at rejection point, then closed profitably.
+    assert sorted(p.entry_price for p in account.open_positions) == pytest.approx([1.08100, 1.08200])
+
+    profitable_exits = []
+    for pos in list(account.open_positions):
+        exit_prices = calculate_exit_prices(pos.action, pos.entry_price, 10)
+        exit_result = manage_position_exit(
+            account=account,
+            position_id=pos.position_id,
+            take_profit=exit_prices["take_profit"],
+            stop_loss=exit_prices["stop_loss"],
+            candle_high=1.08150,
+            candle_low=1.07950,  # reaches both SELL TPs (1.08000, 1.08100)
+        )
+        if exit_result is not None:
+            profitable_exits.append(exit_result)
+
+    assert len(profitable_exits) == 2
+    assert all(e["reason"] == "TAKE_PROFIT" for e in profitable_exits)
+    assert all(e["pnl"] > 0 for e in profitable_exits)
+    assert account.open_positions == []
+    assert account.balance > starting_balance  # no daily-loss pressure on revisit
+
+    # 4) Revisit target level: accepted because rejected order did not occupy it.
+    target_accepted = place_simulated_order(
+        action="BUY",
+        price=1.07900,
+        quantity=30,
+        daily_loss=0.0,
+        account=account,
+        starting_balance=starting_balance,
+        grid_spacing_pips=10,
+    )
+    assert target_accepted["status"] == "SIMULATED"
+    assert target_accepted["position_id"] is not None
+
+    accepted_position = next(
+        p for p in account.open_positions if p.position_id == target_accepted["position_id"]
+    )
+    assert accepted_position.entry_price == pytest.approx(1.07900)
+
+
+def test_multiple_signals_same_candle_do_not_create_duplicate_open_position_for_level(tmp_path):
+    # Multiple grid levels are signaled across the simulation. A level already
+    # occupied by an open position must reject a later revisit signal; no level
+    # may ever have more than one open position.
+    data = pd.DataFrame({
+        "time": [
+            "2026-10-12T10:00:00Z",
+            "2026-10-12T10:05:00Z",
+            "2026-10-12T10:10:00Z",
+        ],
+        "open":  [1.0800, 1.0800, 1.0785],
+        "high":  [1.0801, 1.0801, 1.0796],  # 1.07900 BUY TP (1.08000) not hit
+        "low":   [1.0799, 1.0784, 1.0784],  # 1.07900 BUY SL (1.07800) not hit
+        "close": [1.0800, 1.0785, 1.0795],  # revisit 1.07900 upward while open
+        "volume": [100, 120, 110],
+    })
+
+    file_path = tmp_path / "multi_signal_same_level.csv"
+    data.to_csv(file_path, index=False)
+
+    result = run_simulation(str(file_path))
+
+    level_1079_orders = [
+        o for o in result["orders"]
+        if o["price"] == pytest.approx(1.0790)
+    ]
+
+    # Revisit of occupied level is rejected (no duplicate open position).
+    assert [o["action"] for o in level_1079_orders] == ["BUY", "SELL"]
+    assert [o["status"] for o in level_1079_orders] == ["SIMULATED", "REJECTED"]
+    assert sum(
+        1 for p in result["account"].open_positions
+        if p.entry_price == pytest.approx(1.0790)
+    ) == 1
+
+    # Invariant: never more than one open position per grid level.
+    entry_prices = [p.entry_price for p in result["account"].open_positions]
+    for price in entry_prices:
+        assert sum(p == pytest.approx(price) for p in entry_prices) == 1
+
+
+def test_existing_risk_management_still_rejects_when_level_free(tmp_path):
+    # With level free, daily loss risk limit must still reject the order.
+    data = pd.DataFrame({
+        "time": [
+            "2026-10-12T10:00:00Z",
+            "2026-10-12T10:05:00Z",
+        ],
+        "open":  [1.0805, 1.0805],
+        "high":  [1.0806, 1.0806],
+        "low":   [1.0804, 1.0794],
+        "close": [1.0805, 1.0795],
+        "volume": [100, 120],
+    })
+
+    file_path = tmp_path / "risk_still_applies.csv"
+    data.to_csv(file_path, index=False)
+
+    result = run_simulation(str(file_path), daily_loss=0.10)
+
+    assert len(result["orders"]) > 0
+    assert all(order["status"] == "REJECTED" for order in result["orders"])
+    assert result["account"].open_positions == []

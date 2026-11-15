@@ -60,16 +60,27 @@ def place_simulated_order(
     if stop_loss_price <= 0:
         raise ValueError("Stop-loss price must be greater than zero.")
 
-    # Ask the risk manager to calculate the actual planned risk.
-    approved = can_open_trade(
-        daily_loss=daily_loss,
-        entry_price=price,
-        stop_loss_price=stop_loss_price,
-        quantity=quantity,
-        starting_balance=starting_balance,
-        account_balance=account.balance,
-        open_positions=account.open_positions,
+    # A grid level cannot open another position while one remains open at that level.
+    # Occupancy is derived from open positions using entry_price as the originating
+    # grid-level identifier, compared with instrument tick-aware tolerance.
+    level_occupied = any(
+        abs(position.entry_price - price) <= float(instrument.tick_size) / 10
+        for position in account.open_positions
     )
+
+    # Ask the risk manager to calculate the actual planned risk.
+    if level_occupied:
+        approved = False
+    else:
+        approved = can_open_trade(
+            daily_loss=daily_loss,
+            entry_price=price,
+            stop_loss_price=stop_loss_price,
+            quantity=quantity,
+            starting_balance=starting_balance,
+            account_balance=account.balance,
+            open_positions=account.open_positions,
+        )
 
     position_id = None
 
