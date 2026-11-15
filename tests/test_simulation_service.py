@@ -316,11 +316,16 @@ def test_grid_level_becomes_eligible_again_after_position_closes(tmp_path):
 
 
 def test_rejected_order_does_not_occupy_grid_level():
-    # Deterministic two-blocker sequence using existing risk controls and
-    # simulation components (test-only; no production changes).
+    # Deterministic sequence proving a risk-rejected (non-opened) order does not
+    # occupy its grid level. With Stage 2 daily/open-risk budgeting, combined
+    # open-position risk exhausts both remaining open-risk and remaining daily
+    # budget for the target level (safe size 0.0) so the first attempt is
+    # rejected without opening a position; after blockers close profitably the
+    # same level is accepted.
     # Blocker A: SELL 1.08100 qty 40 ($0.04). Blocker B: SELL 1.08200 qty 40 ($0.04).
-    # Target:    BUY  1.07900 qty 30 ($0.03). Per-trade/daily limits OK; combined
-    # open-risk with both blockers open = $0.11 > $0.10 => target rejected.
+    # Target:    BUY  1.07900 (10-pip stop). Open risk $0.08 => remaining open/daily
+    # budget $0.02 exhausted for an additional trade? with 0.02 available sizing would
+    # allow 20u, so use blockers totaling $0.10 open risk to force zero safe size.
     from execution.order_manager import place_simulated_order
     from portfolio.account_manager import create_account
     from backtesting.backtest_engine import calculate_exit_prices, manage_position_exit
@@ -329,11 +334,11 @@ def test_rejected_order_does_not_occupy_grid_level():
     account = create_account(INITIAL_BALANCE)
     starting_balance = INITIAL_BALANCE
 
-    # 1) Open two blocker positions at different grid levels.
+    # 1) Open two blocker positions consuming the full open/daily risk budget.
     blocker_a = place_simulated_order(
         action="SELL",
         price=1.08100,
-        quantity=40,
+        quantity=50,
         daily_loss=0.0,
         account=account,
         starting_balance=starting_balance,
@@ -342,7 +347,7 @@ def test_rejected_order_does_not_occupy_grid_level():
     blocker_b = place_simulated_order(
         action="SELL",
         price=1.08200,
-        quantity=40,
+        quantity=50,
         daily_loss=0.0,
         account=account,
         starting_balance=starting_balance,
@@ -350,8 +355,10 @@ def test_rejected_order_does_not_occupy_grid_level():
     )
     assert blocker_a["status"] == "SIMULATED"
     assert blocker_b["status"] == "SIMULATED"
+    assert blocker_a["quantity"] == pytest.approx(50.0)
+    assert blocker_b["quantity"] == pytest.approx(50.0)
 
-    # 2) Target level rejection while blockers remain open.
+    # 2) Target level rejected while blockers remain open (budget exhausted).
     # Candle range chosen to NOT hit blocker exits before rejection:
     # SELL 1.08100 TP=1.08000/SL=1.08200, SELL 1.08200 TP=1.08100/SL=1.08300.
     # high=1.08150 < 1.08200, low=1.08110 > 1.08100 => neither TP nor SL touched.
@@ -378,10 +385,11 @@ def test_rejected_order_does_not_occupy_grid_level():
         starting_balance=starting_balance,
         grid_spacing_pips=10,
     )
-    # Specifically combined open-risk: per-trade $0.03 and daily 0 are within limits,
-    # but projected combined open risk 0.04 + 0.04 + 0.03 = 0.11 > 0.10.
+    # Budget exhausted by open-position risk: safe quantity 0.0, so rejected with
+    # no position opened (rejected order must not occupy the grid level).
     assert target_rejected["status"] == "REJECTED"
     assert target_rejected["position_id"] is None
+    assert target_rejected["quantity"] == pytest.approx(0.0)
     assert not any(p.entry_price == pytest.approx(1.07900) for p in account.open_positions)
 
     # 3) Both blockers still open at rejection point, then closed profitably.
@@ -489,3 +497,173 @@ def test_existing_risk_management_still_rejects_when_level_free(tmp_path):
     assert len(result["orders"]) > 0
     assert all(order["status"] == "REJECTED" for order in result["orders"])
     assert result["account"].open_positions == []
+
+
+def test_simulation_auto_sizes_orders_when_quantity_omitted(tmp_path):
+    data = pd.DataFrame({
+        "time": [
+            "2026-10-12T10:00:00Z",
+            "2026-10-12T10:05:00Z",
+        ],
+        "open":  [1.0800, 1.0800],
+        "high":  [1.0801, 1.0801],
+        "low":   [1.0799, 1.0789],
+        "close": [1.0800, 1.0790],
+        "volume": [100, 120],
+    })
+
+    file_path = tmp_path / "auto_sized.csv"
+    data.to_csv(file_path, index=False)
+
+    # quantity genuinely omitted; smaller initial balance => safe size differs
+    # from legacy fixed default of 50 (10-pip stop, $8 balance, 0.5% => 40 units).
+    result = run_simulation(str(file_path), initial_balance=8.0)
+
+    simulated = [o for o in result["orders"] if o["status"] == "SIMULATED"]
+    assert simulated
+    assert simulated[0]["quantity"] == pytest.approx(40.0)
+    assert result["account"].open_positions[0].quantity == pytest.approx(40.0)
+    # Distinguish from old fixed default quantity path.
+    assert simulated[0]["quantity"] != pytest.approx(50.0)
+
+
+def test_simulation_multiple_same_candle_orders_cannot_exceed_daily_risk_budget(tmp_path):
+    # One candle crosses 1.07900 and 1.07800 downward => two BUY signals.
+    # Remaining daily-risk allowance is $0.07 (daily_loss=0.03 on $10 max $0.10),
+    # while total-open-risk allowance is $0.10 (no open positions). Both 50-unit
+    # trades (each $0.05 risk) would fit total-open-risk (0.10) but together exceed
+    # remaining daily-risk (0.07). Daily-risk enforcement must reject the excess.
+    data = pd.DataFrame({
+        "time": [
+            "2026-10-12T10:00:00Z",
+            "2026-10-12T10:05:00Z",
+        ],
+        "open":  [1.0800, 1.0800],
+        "high":  [1.0801, 1.0801],
+        "low":   [1.0799, 1.0774],
+        "close": [1.0800, 1.0775],
+        "volume": [100, 120],
+    })
+
+    file_path = tmp_path / "same_candle_budget.csv"
+    data.to_csv(file_path, index=False)
+
+    result = run_simulation(str(file_path), daily_loss=0.03)
+
+    simulated = [o for o in result["orders"] if o["status"] == "SIMULATED"]
+    rejected = [o for o in result["orders"] if o["status"] == "REJECTED"]
+
+    # Would fit total-open-risk allowance (0.10) but not remaining daily-risk (0.07).
+    # First order uses $0.05; second is capped to remaining daily budget ($0.02)
+    # rather than rejected, because explicit/auto quantities are capped to safe size.
+    assert len(simulated) == 2
+    quantities = sorted(o["quantity"] for o in simulated)
+    assert quantities == pytest.approx([20.0, 50.0])
+
+    total_risk = sum(
+        abs(p.entry_price - p.stop_loss_price) * p.quantity
+        for p in result["account"].open_positions
+    )
+    assert total_risk == pytest.approx(0.07)
+    assert total_risk <= 0.07 + 1e-9
+    assert total_risk <= 0.10 + 1e-9  # still within total-open-risk limit
+
+
+def test_simulation_updates_open_position_risk_between_sequential_orders(tmp_path):
+    # Existing open risk reduces what later sequential orders in same candle can take.
+    # t1: upward cross opens a SELL at 1.08100. t2: downward crosses 1.08000 and
+    # 1.07900 in one candle; open-position risk from t1 is present when evaluating
+    # these sequential signals (approved orders update account.open_positions).
+    data = pd.DataFrame({
+        "time": [
+            "2026-10-12T10:00:00Z",
+            "2026-10-12T10:05:00Z",
+            "2026-10-12T10:10:00Z",
+        ],
+        "open":  [1.0800, 1.0800, 1.0805],
+        "high":  [1.0801, 1.0816, 1.0806],  # no SELL 1.08100 TP (1.08000) hit at t2
+        "low":   [1.0799, 1.0799, 1.0774],  # no SELL 1.08100 SL (1.08200) hit
+        "close": [1.0800, 1.0815, 1.0775],
+        "volume": [100, 120, 120],
+    })
+
+    file_path = tmp_path / "sequential_open_risk.csv"
+    data.to_csv(file_path, index=False)
+
+    result = run_simulation(str(file_path))
+
+    simulated = [o for o in result["orders"] if o["status"] == "SIMULATED"]
+    assert len(simulated) >= 2
+
+    # Combined planned risk of all open positions must remain within total-open-risk limit.
+    total_open_risk = 0.0
+    for position in result["account"].open_positions:
+        total_open_risk += abs(position.entry_price - position.stop_loss_price) * position.quantity
+    assert total_open_risk <= 0.10 + 1e-9
+
+
+def test_simulation_closing_position_updates_available_risk_budget(tmp_path):
+    # First position closes at take-profit (profit), freeing risk/open budget so
+    # the same level can reopen later (and sizing reflects restored allowance).
+    data = pd.DataFrame({
+        "time": [
+            "2026-10-12T10:00:00Z",
+            "2026-10-12T10:05:00Z",
+            "2026-10-12T10:10:00Z",
+            "2026-10-12T10:15:00Z",
+        ],
+        "open":  [1.0800, 1.0800, 1.0790, 1.0800],
+        "high":  [1.0801, 1.0801, 1.0805, 1.0801],
+        "low":   [1.0799, 1.0789, 1.0789, 1.0789],
+        "close": [1.0800, 1.0790, 1.0800, 1.0790],
+        "volume": [100, 120, 110, 130],
+    })
+
+    file_path = tmp_path / "reopen_budget.csv"
+    data.to_csv(file_path, index=False)
+
+    result = run_simulation(str(file_path))
+
+    level_1079 = [o for o in result["orders"] if o["price"] == pytest.approx(1.0790)]
+    assert len(level_1079) == 2
+    assert all(o["status"] == "SIMULATED" for o in level_1079)
+    # Auto-sized: initial open is 50u ($0.05 risk). After profitable closes and
+    # restored allowance, the reopened trade is sized from increased balance with
+    # no open risk (profit reduced daily loss; per-trade limit applies).
+    assert level_1079[0]["quantity"] == pytest.approx(50.0)
+    assert level_1079[1]["quantity"] > level_1079[0]["quantity"]
+    assert any(p["entry_price"] == pytest.approx(1.0790) for p in result["account"].closed_positions)
+
+
+@pytest.mark.parametrize("invalid_quantity", [float("nan"), float("inf"), float("-inf")])
+def test_run_simulation_rejects_non_finite_explicit_quantity(tmp_path, invalid_quantity):
+    data = pd.DataFrame({
+        "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+        "open": [1.0805, 1.0805],
+        "high": [1.0806, 1.0806],
+        "low": [1.0804, 1.0794],
+        "close": [1.0805, 1.0795],
+        "volume": [100, 120],
+    })
+    file_path = tmp_path / "bad_qty.csv"
+    data.to_csv(file_path, index=False)
+
+    with pytest.raises(ValueError):
+        run_simulation(str(file_path), quantity=invalid_quantity)
+
+
+@pytest.mark.parametrize("invalid_daily_loss", [float("nan"), float("inf"), float("-inf")])
+def test_run_simulation_rejects_non_finite_daily_loss(tmp_path, invalid_daily_loss):
+    data = pd.DataFrame({
+        "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+        "open": [1.0805, 1.0805],
+        "high": [1.0806, 1.0806],
+        "low": [1.0804, 1.0794],
+        "close": [1.0805, 1.0795],
+        "volume": [100, 120],
+    })
+    file_path = tmp_path / "bad_dl.csv"
+    data.to_csv(file_path, index=False)
+
+    with pytest.raises(ValueError):
+        run_simulation(str(file_path), daily_loss=invalid_daily_loss)

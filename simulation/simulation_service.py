@@ -1,3 +1,5 @@
+import math
+
 from config.instrument import EURUSD_SPEC, InstrumentSpec
 from config.settings import INITIAL_BALANCE
 from market.data_service import load_market_data
@@ -19,7 +21,7 @@ from backtesting.backtest_engine import (
 
 def run_simulation(
     file_path: str,
-    quantity: float = 50,
+    quantity: float | None = None,
     daily_loss: float = 0.0,
     initial_balance: float = INITIAL_BALANCE,
     instrument: InstrumentSpec = EURUSD_SPEC,
@@ -27,11 +29,20 @@ def run_simulation(
     """Run the grid strategy against historical candle data."""
 
     # Validate inputs before processing market data.
-    if quantity <= 0:
-        raise ValueError("Quantity must be greater than zero.")
+    if quantity is not None:
+        if not math.isfinite(quantity):
+            raise ValueError("Quantity must be a finite number.")
+        if quantity <= 0:
+            raise ValueError("Quantity must be greater than zero.")
+
+    if not math.isfinite(daily_loss):
+        raise ValueError("Daily loss must be a finite number.")
 
     if daily_loss < 0:
         raise ValueError("Daily loss cannot be negative.")
+
+    if not math.isfinite(initial_balance):
+        raise ValueError("Initial balance must be a finite number.")
 
     if initial_balance <= 0:
         raise ValueError("Initial balance must be greater than zero.")

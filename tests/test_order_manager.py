@@ -72,7 +72,8 @@ def test_reject_order_when_daily_loss_limit_reached():
 def test_reject_order_when_trade_risk_is_too_high():
     account = create_account(10.00)
 
-    # A 1,000 EUR position risks approximately $1 with a 10-pip stop.
+    # Requested 1,000 EUR would risk ~$1 at 10-pip stop; safe quantity is 50
+    # (0.5% of $10 / 0.0010). Explicit quantity is a maximum cap.
     order = place_simulated_order(
         action="BUY",
         price=1.07900,
@@ -81,9 +82,13 @@ def test_reject_order_when_trade_risk_is_too_high():
         account=account,
     )
 
-    assert order["status"] == "REJECTED"
-    assert order["position_id"] is None
-    assert account.open_positions == []
+    assert order["status"] == "SIMULATED"
+    assert order["position_id"] is not None
+    assert order["quantity"] == pytest.approx(50.0)
+    assert len(account.open_positions) == 1
+    assert account.open_positions[0].quantity == pytest.approx(50.0)
+    # Risk-approved, opened, and recorded quantities must be identical.
+    assert order["quantity"] == account.open_positions[0].quantity
 
 
 def test_reject_invalid_action():
@@ -455,3 +460,193 @@ def test_reject_non_positive_normalized_stop_loss_safely():
             instrument=spec_4dp,
             grid_spacing_pips=1,
         )
+
+
+def test_auto_sizes_quantity_when_omitted():
+    account = create_account(10.00)
+
+    order = place_simulated_order(
+        action="BUY",
+        price=1.08000,
+        daily_loss=0.0,
+        account=account,
+    )
+
+    # $0.05 per-trade / 0.0010 stop distance = 50 units.
+    assert order["status"] == "SIMULATED"
+    assert order["quantity"] == pytest.approx(50.0)
+    assert order["position_id"] is not None
+    assert len(account.open_positions) == 1
+    assert account.open_positions[0].quantity == pytest.approx(50.0)
+
+
+def test_explicit_quantity_treated_as_maximum_cap():
+    account = create_account(10.00)
+
+    order = place_simulated_order(
+        action="BUY",
+        price=1.08000,
+        quantity=100,  # cap above safe size
+        daily_loss=0.0,
+        account=account,
+    )
+
+    assert order["status"] == "SIMULATED"
+    assert order["quantity"] == pytest.approx(50.0)
+    assert account.open_positions[0].quantity == pytest.approx(50.0)
+
+
+def test_explicit_quantity_below_safe_size_is_preserved():
+    account = create_account(10.00)
+
+    order = place_simulated_order(
+        action="BUY",
+        price=1.08000,
+        quantity=20,
+        daily_loss=0.0,
+        account=account,
+    )
+
+    assert order["status"] == "SIMULATED"
+    assert order["quantity"] == pytest.approx(20.0)
+    assert account.open_positions[0].quantity == pytest.approx(20.0)
+
+
+def test_zero_calculated_quantity_results_in_rejection():
+    account = create_account(10.00)
+
+    # Existing open risk $0.10 exhausts total-open-risk and daily-risk budgets.
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08100,
+        quantity=100,
+        stop_loss_price=1.08000,
+    )
+
+    order = place_simulated_order(
+        action="SELL",
+        price=1.07900,
+        daily_loss=0.0,
+        account=account,
+    )
+
+    assert order["status"] == "REJECTED"
+    assert order["position_id"] is None
+    assert order["quantity"] == 0
+    assert len(account.open_positions) == 1
+
+
+def test_occupancy_rejection_happens_before_sizing():
+    account = create_account(10.00)
+
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=10,
+        stop_loss_price=1.07900,
+    )
+
+    order = place_simulated_order(
+        action="SELL",
+        price=1.08000,
+        daily_loss=0.0,
+        account=account,
+    )
+
+    assert order["status"] == "REJECTED"
+    assert order["position_id"] is None
+    # Level is occupied; sizing must not produce an opened/alternative quantity.
+    assert len(account.open_positions) == 1
+    assert account.open_positions[0].entry_price == pytest.approx(1.08000)
+
+
+@pytest.mark.parametrize("invalid_price", [float("nan"), float("inf"), float("-inf")])
+def test_rejects_non_finite_price_at_public_entry(invalid_price):
+    account = create_account(10.00)
+
+    with pytest.raises(ValueError):
+        place_simulated_order(
+            action="BUY",
+            price=invalid_price,
+            quantity=50,
+            daily_loss=0.02,
+            account=account,
+        )
+
+
+@pytest.mark.parametrize("invalid_quantity", [float("nan"), float("inf"), float("-inf")])
+def test_rejects_non_finite_explicit_quantity_at_public_entry(invalid_quantity):
+    account = create_account(10.00)
+
+    with pytest.raises(ValueError):
+        place_simulated_order(
+            action="BUY",
+            price=1.08000,
+            quantity=invalid_quantity,
+            daily_loss=0.02,
+            account=account,
+        )
+
+
+@pytest.mark.parametrize("invalid_daily_loss", [float("nan"), float("inf"), float("-inf")])
+def test_rejects_non_finite_daily_loss_at_public_entry(invalid_daily_loss):
+    account = create_account(10.00)
+
+    with pytest.raises(ValueError):
+        place_simulated_order(
+            action="BUY",
+            price=1.08000,
+            quantity=50,
+            daily_loss=invalid_daily_loss,
+            account=account,
+        )
+
+
+def test_approved_order_risk_does_not_exceed_nominal_budget_due_to_rounding():
+    # Effective quantity (auto-sized) must not imply monetary risk above the
+    # nominal permitted budget (per-trade/open-risk/daily), even with float rounding.
+    account = create_account(10.00)
+
+    order = place_simulated_order(
+        action="BUY",
+        price=1.0,
+        daily_loss=0.0,
+        account=account,
+        grid_spacing_pips=3000,  # 0.3 stop distance; 0.5% of $10 => $0.05 budget
+    )
+
+    assert order["status"] == "SIMULATED"
+    assert order["quantity"] > 0
+    stop_distance = abs(order["price"] - order["stop_loss"])
+    assert stop_distance * order["quantity"] <= 0.05 + 0.0
+    assert stop_distance * account.open_positions[0].quantity <= 0.05 + 0.0
+    assert order["quantity"] == account.open_positions[0].quantity
+
+
+def test_explicit_cap_respects_nominal_remaining_daily_budget():
+    # Requested qty exceeds remaining daily budget; capped effective qty must fit.
+    account = create_account(10.00)
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=30,
+        stop_loss_price=1.07900,  # $0.03 open risk
+    )
+
+    # Remaining daily = 0.10 - 0.02 - 0.03 = 0.05
+    order = place_simulated_order(
+        action="BUY",
+        price=1.08100,
+        quantity=60,  # requests $0.06 risk
+        daily_loss=0.02,
+        account=account,
+    )
+
+    assert order["status"] == "SIMULATED"
+    assert order["quantity"] <= 50.0 + 1e-12
+    stop_distance = abs(order["price"] - order["stop_loss"])
+    assert stop_distance * order["quantity"] <= 0.05 + 0.0
+    assert order["quantity"] == account.open_positions[-1].quantity

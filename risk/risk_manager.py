@@ -1,3 +1,5 @@
+import math
+
 from config.settings import (
     INITIAL_BALANCE,
     MAX_DAILY_LOSS_PERCENT,
@@ -10,7 +12,10 @@ from portfolio.account_manager import Position
 def calculate_max_daily_loss(
     starting_balance: float = INITIAL_BALANCE,
 ) -> float:
-    """Calculate the maximum permitted daily loss."""
+    """Calculate the maximum permitted daily loss (based on starting_balance)."""
+
+    if not math.isfinite(starting_balance):
+        raise ValueError("Starting balance must be a finite number.")
 
     if starting_balance <= 0:
         raise ValueError("Starting balance must be greater than zero.")
@@ -24,7 +29,10 @@ def calculate_max_daily_loss(
 def calculate_max_trade_risk(
     account_balance: float = INITIAL_BALANCE,
 ) -> float:
-    """Calculate the maximum planned risk for one trade."""
+    """Calculate the maximum planned risk for one trade (based on account_balance)."""
+
+    if not math.isfinite(account_balance):
+        raise ValueError("Account balance must be a finite number.")
 
     if account_balance <= 0:
         raise ValueError("Account balance must be greater than zero.")
@@ -38,7 +46,10 @@ def calculate_max_trade_risk(
 def calculate_max_total_open_risk(
     account_balance: float = INITIAL_BALANCE,
 ) -> float:
-    """Calculate the maximum planned risk across open positions."""
+    """Calculate the maximum planned risk across open positions (based on account_balance)."""
+
+    if not math.isfinite(account_balance):
+        raise ValueError("Account balance must be a finite number.")
 
     if account_balance <= 0:
         raise ValueError("Account balance must be greater than zero.")
@@ -55,6 +66,15 @@ def calculate_trade_risk(
     quantity: float,
 ) -> float:
     """Calculate the planned monetary loss if the stop-loss is reached."""
+
+    if not math.isfinite(entry_price):
+        raise ValueError("Entry price must be a finite number.")
+
+    if not math.isfinite(stop_loss_price):
+        raise ValueError("Stop-loss price must be a finite number.")
+
+    if not math.isfinite(quantity):
+        raise ValueError("Quantity must be a finite number.")
 
     if entry_price <= 0:
         raise ValueError("Entry price must be greater than zero.")
@@ -89,6 +109,36 @@ def calculate_open_risk(positions: list[Position]) -> float:
     return total_risk
 
 
+def calculate_remaining_daily_budget(
+    realized_daily_loss: float,
+    open_positions: list[Position] | None = None,
+    starting_balance: float = INITIAL_BALANCE,
+) -> float:
+    """Calculate remaining daily risk budget after realized loss and open risk."""
+
+    if not math.isfinite(realized_daily_loss):
+        raise ValueError("Realized daily loss must be a finite number.")
+
+    if realized_daily_loss < 0:
+        raise ValueError("Daily loss cannot be negative.")
+
+    max_daily_loss = calculate_max_daily_loss(starting_balance)
+    current_open_risk = calculate_open_risk(open_positions or [])
+
+    # Use Decimal for nominal money arithmetic to avoid float drift (e.g. 0.05-0.04).
+    from decimal import Decimal
+
+    remaining = float(
+        Decimal(str(max_daily_loss))
+        - Decimal(str(realized_daily_loss))
+        - Decimal(str(current_open_risk))
+    )
+
+    if remaining <= 1e-12:
+        return 0.0
+    return remaining
+
+
 def can_open_trade(
     daily_loss: float,
     entry_price: float,
@@ -100,29 +150,51 @@ def can_open_trade(
 ) -> bool:
     """Check daily, individual-trade, and combined open-risk limits."""
 
+    if not math.isfinite(daily_loss):
+        raise ValueError("Daily loss must be a finite number.")
+
     if daily_loss < 0:
         raise ValueError("Daily loss cannot be negative.")
 
-    # Calculate the risk of the proposed trade.
+    if not math.isfinite(starting_balance):
+        raise ValueError("Starting balance must be a finite number.")
+
+    if starting_balance <= 0:
+        raise ValueError("Starting balance must be greater than zero.")
+
+    if not math.isfinite(account_balance):
+        raise ValueError("Account balance must be a finite number.")
+
+    if account_balance <= 0:
+        raise ValueError("Account balance must be greater than zero.")
+
     trade_risk = calculate_trade_risk(
         entry_price,
         stop_loss_price,
         quantity,
     )
 
-    # Enforce the daily loss and individual trade limits.
-    if daily_loss >= calculate_max_daily_loss(starting_balance):
+    max_daily_loss = calculate_max_daily_loss(starting_balance)
+    if daily_loss >= max_daily_loss:
         return False
 
-    if trade_risk > calculate_max_trade_risk(account_balance) + 1e-9:
+    if trade_risk > calculate_max_trade_risk(account_balance) + 1e-12:
         return False
 
-    # Check the combined risk of existing and proposed positions.
     current_open_risk = calculate_open_risk(open_positions or [])
     projected_open_risk = current_open_risk + trade_risk
     total_risk_limit = calculate_max_total_open_risk(account_balance)
 
-    if projected_open_risk > total_risk_limit + 1e-9:
+    if projected_open_risk > total_risk_limit + 1e-12:
+        return False
+
+    remaining_daily_budget = calculate_remaining_daily_budget(
+        realized_daily_loss=daily_loss,
+        open_positions=open_positions or [],
+        starting_balance=starting_balance,
+    )
+    # Allow exact boundary, reject meaningful over-budget amounts.
+    if trade_risk > remaining_daily_budget + 1e-12:
         return False
 
     return True

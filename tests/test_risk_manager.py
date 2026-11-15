@@ -63,6 +63,69 @@ def test_reject_negative_daily_loss():
 
 
 @pytest.mark.parametrize(
+    "invalid_value",
+    [float("nan"), float("inf"), float("-inf")],
+)
+def test_calculate_trade_risk_rejects_non_finite_entry_price(invalid_value):
+    with pytest.raises(ValueError):
+        calculate_trade_risk(invalid_value, 1.07900, 1000)
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [float("nan"), float("inf"), float("-inf")],
+)
+def test_calculate_trade_risk_rejects_non_finite_stop_loss_price(invalid_value):
+    with pytest.raises(ValueError):
+        calculate_trade_risk(1.08000, invalid_value, 1000)
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [float("nan"), float("inf"), float("-inf")],
+)
+def test_calculate_trade_risk_rejects_non_finite_quantity(invalid_value):
+    with pytest.raises(ValueError):
+        calculate_trade_risk(1.08000, 1.07900, invalid_value)
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [float("nan"), float("inf"), float("-inf")],
+)
+@pytest.mark.parametrize(
+    "field",
+    ["entry_price", "stop_loss_price", "quantity"],
+)
+def test_can_open_trade_fails_safely_for_invalid_trade_risk_inputs(
+    invalid_value, field
+):
+    kwargs = {
+        "daily_loss": 0.02,
+        "entry_price": 1.08000,
+        "stop_loss_price": 1.07995,
+        "quantity": 1000,
+    }
+    kwargs[field] = invalid_value
+    with pytest.raises(ValueError):
+        can_open_trade(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [float("nan"), float("inf"), float("-inf")],
+)
+def test_can_open_trade_rejects_non_finite_daily_loss(invalid_value):
+    with pytest.raises(ValueError):
+        can_open_trade(
+            daily_loss=invalid_value,
+            entry_price=1.08000,
+            stop_loss_price=1.07995,
+            quantity=1000,
+        )
+
+
+@pytest.mark.parametrize(
     "entry_price, stop_loss_price, quantity",
     [
         (0, 1.07900, 1000),
@@ -171,5 +234,303 @@ def test_reject_trade_when_combined_risk_exceeds_limit():
         stop_loss_price=1.07900,
         quantity=30,
         account_balance=account.balance,
+        open_positions=account.open_positions,
+    ) is False
+
+
+def test_calculate_remaining_daily_budget_normal_conditions():
+    from risk.risk_manager import calculate_remaining_daily_budget
+
+    account = create_account()
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=30,
+        stop_loss_price=1.07900,  # $0.03 open risk
+    )
+
+    # max daily $0.10 - realized $0.02 - open risk $0.03 = $0.05
+    assert calculate_remaining_daily_budget(
+        realized_daily_loss=0.02,
+        open_positions=account.open_positions,
+        starting_balance=10.00,
+    ) == pytest.approx(0.05)
+
+
+def test_calculate_remaining_daily_budget_at_maximum():
+    from risk.risk_manager import calculate_remaining_daily_budget
+
+    assert calculate_remaining_daily_budget(
+        realized_daily_loss=0.10,
+        open_positions=[],
+        starting_balance=10.00,
+    ) == pytest.approx(0.0)
+
+
+def test_calculate_remaining_daily_budget_exceeds_maximum():
+    from risk.risk_manager import calculate_remaining_daily_budget
+
+    assert calculate_remaining_daily_budget(
+        realized_daily_loss=0.12,
+        open_positions=[],
+        starting_balance=10.00,
+    ) == pytest.approx(0.0)
+
+
+def test_calculate_remaining_daily_budget_reduced_by_open_position_risk():
+    from risk.risk_manager import calculate_remaining_daily_budget
+
+    account = create_account()
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=80,
+        stop_loss_price=1.07900,  # $0.08 open risk
+    )
+
+    assert calculate_remaining_daily_budget(
+        realized_daily_loss=0.01,
+        open_positions=account.open_positions,
+        starting_balance=10.00,
+    ) == pytest.approx(0.01)
+
+
+def test_reject_trade_when_exceeds_remaining_daily_budget():
+    account = create_account()
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=40,
+        stop_loss_price=1.07900,  # $0.04 open risk
+    )
+
+    # Remaining daily budget = 0.10 - 0.02 - 0.04 = 0.04, proposed trade risk $0.05.
+    # Per-trade ($0.05 limit) and total open-risk ($0.09) are within limits.
+    assert can_open_trade(
+        daily_loss=0.02,
+        entry_price=1.08100,
+        stop_loss_price=1.08000,
+        quantity=50,
+        starting_balance=10.00,
+        account_balance=account.balance,
+        open_positions=account.open_positions,
+    ) is False
+
+
+def test_accept_trade_at_exact_remaining_daily_budget_boundary():
+    account = create_account()
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=40,
+        stop_loss_price=1.07900,  # $0.04 open risk
+    )
+
+    # Remaining daily budget = 0.10 - 0.02 - 0.04 = 0.04, proposed trade risk $0.04.
+    assert can_open_trade(
+        daily_loss=0.02,
+        entry_price=1.08100,
+        stop_loss_price=1.08000,
+        quantity=40,
+        starting_balance=10.00,
+        account_balance=account.balance,
+        open_positions=account.open_positions,
+    ) is True
+
+
+def test_realized_profits_restore_daily_allowance():
+    account = create_account()
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=50,
+        stop_loss_price=1.07900,  # $0.05 open risk
+    )
+
+    # Realized daily loss reduced by profits to 0.00 => remaining = 0.10 - 0 - 0.05.
+    assert can_open_trade(
+        daily_loss=0.00,
+        entry_price=1.08100,
+        stop_loss_price=1.08000,
+        quantity=50,
+        starting_balance=10.00,
+        account_balance=account.balance,
+        open_positions=account.open_positions,
+    ) is True
+
+
+def test_closed_positions_do_not_contribute_to_open_position_risk():
+    account = create_account()
+    position = open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=80,
+        stop_loss_price=1.07900,
+    )
+
+    # Close the position (realized P&L accounted separately via daily loss input).
+    from portfolio.account_manager import close_position
+
+    close_position(account, position.position_id, 1.07900)
+
+    # No open-position risk remains; closed position must not reduce budget.
+    assert can_open_trade(
+        daily_loss=0.08,
+        entry_price=1.08100,
+        stop_loss_price=1.08000,
+        quantity=20,
+        starting_balance=10.00,
+        account_balance=account.balance,
+        open_positions=account.open_positions,
+    ) is True
+    assert calculate_open_risk(account.open_positions) == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [float("nan"), float("inf"), float("-inf"), 0, -1],
+)
+def test_calculate_max_daily_loss_rejects_invalid_starting_balance(invalid_value):
+    with pytest.raises(ValueError):
+        calculate_max_daily_loss(invalid_value)
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [float("nan"), float("inf"), float("-inf"), 0, -1],
+)
+def test_calculate_remaining_daily_budget_rejects_invalid_starting_balance(invalid_value):
+    from risk.risk_manager import calculate_remaining_daily_budget
+
+    with pytest.raises(ValueError):
+        calculate_remaining_daily_budget(
+            realized_daily_loss=0.02,
+            open_positions=[],
+            starting_balance=invalid_value,
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [float("nan"), float("inf"), float("-inf"), 0, -1],
+)
+def test_can_open_trade_rejects_invalid_starting_balance(invalid_value):
+    with pytest.raises(ValueError):
+        can_open_trade(
+            daily_loss=0.0,
+            entry_price=1.08000,
+            stop_loss_price=1.07900,
+            quantity=10,
+            starting_balance=invalid_value,
+            account_balance=10.00,
+            open_positions=[],
+        )
+
+
+def test_daily_loss_budget_uses_starting_balance_not_account_balance():
+    # Same account balance but smaller starting balance => smaller daily cap.
+    # Daily max is 1% of starting_balance: $0.05 here, so realized 0.04 + trade 0.02 exceeds.
+    assert can_open_trade(
+        daily_loss=0.04,
+        entry_price=1.08000,
+        stop_loss_price=1.07900,
+        quantity=20,  # $0.02 risk
+        starting_balance=5.00,   # max daily $0.05
+        account_balance=20.00,   # large enough for per-trade/open-risk limits
+        open_positions=[],
+    ) is False
+
+    # Larger starting balance allows same trade (daily max $0.20).
+    assert can_open_trade(
+        daily_loss=0.04,
+        entry_price=1.08000,
+        stop_loss_price=1.07900,
+        quantity=20,
+        starting_balance=20.00,
+        account_balance=20.00,
+        open_positions=[],
+    ) is True
+
+
+def test_per_trade_and_total_open_risk_limits_use_account_balance_not_starting_balance():
+    # Daily budget based on starting_balance is ample ($0.20), but account_balance is small:
+    # per-trade max 0.5% of $10 => $0.05, so $0.06 trade risk must be rejected.
+    assert can_open_trade(
+        daily_loss=0.0,
+        entry_price=1.08000,
+        stop_loss_price=1.07900,
+        quantity=60,  # $0.06 risk
+        starting_balance=20.00,
+        account_balance=10.00,
+        open_positions=[],
+    ) is False
+
+    # With higher account_balance, per-trade limit allows it ($0.10 max).
+    assert can_open_trade(
+        daily_loss=0.0,
+        entry_price=1.08000,
+        stop_loss_price=1.07900,
+        quantity=60,
+        starting_balance=20.00,
+        account_balance=20.00,
+        open_positions=[],
+    ) is True
+
+    # Total open-risk also uses account_balance: 1% of $10 => $0.10 cap.
+    account = create_account(10.00)
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=80,
+        stop_loss_price=1.07900,  # $0.08 open risk
+    )
+    assert can_open_trade(
+        daily_loss=0.0,
+        entry_price=1.08100,
+        stop_loss_price=1.08000,
+        quantity=30,  # $0.03, projected $0.11 > $0.10 (1% of account_balance)
+        starting_balance=20.00,   # daily cap ample
+        account_balance=10.00,
+        open_positions=account.open_positions,
+    ) is False
+
+
+def test_can_open_trade_rejects_when_trade_risk_exceeds_nominal_remaining_budget():
+    # Exact boundary is allowed; any quantity implying risk above nominal remaining
+    # daily budget must be rejected (no floating-point over-approval).
+    account = create_account(10.00)
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=40,
+        stop_loss_price=1.07900,  # $0.04 open risk
+    )
+
+    # Remaining daily budget = 0.10 - 0.02 - 0.04 = 0.04.
+    assert can_open_trade(
+        daily_loss=0.02,
+        entry_price=1.08100,
+        stop_loss_price=1.08000,
+        quantity=40,
+        starting_balance=10.00,
+        account_balance=10.00,
+        open_positions=account.open_positions,
+    ) is True
+
+    assert can_open_trade(
+        daily_loss=0.02,
+        entry_price=1.08100,
+        stop_loss_price=1.08000,
+        quantity=40.0000001,
+        starting_balance=10.00,
+        account_balance=10.00,
         open_positions=account.open_positions,
     ) is False

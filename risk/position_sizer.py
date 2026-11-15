@@ -1,9 +1,12 @@
 import math
+
+from config.settings import INITIAL_BALANCE
 from portfolio.account_manager import Position
 from risk.risk_manager import (
     calculate_max_trade_risk,
     calculate_max_total_open_risk,
     calculate_open_risk,
+    calculate_remaining_daily_budget,
 )
 
 
@@ -12,10 +15,15 @@ def calculate_position_size(
     stop_loss_price: float,
     account_balance: float,
     open_positions: list[Position] | None = None,
+    daily_loss: float = 0.0,
+    starting_balance: float = INITIAL_BALANCE,
 ) -> float:
     """
-    Calculate the maximum quantity allowed by individual and combined
-    open-risk limits.
+    Calculate the maximum quantity allowed by individual, combined open-risk,
+    and remaining daily-risk limits.
+
+    Daily-risk budget is based on starting_balance; per-trade and total
+    open-risk limits are based on account_balance.
 
     This is a simplified simulation calculation, not a broker-ready
     forex lot-size calculation.
@@ -26,13 +34,15 @@ def calculate_position_size(
         "Entry price": entry_price,
         "Stop-loss price": stop_loss_price,
         "Account balance": account_balance,
+        "Daily loss": daily_loss,
+        "Starting balance": starting_balance,
     }
 
     for name, value in inputs.items():
         if not math.isfinite(value):
             raise ValueError(f"{name} must be a finite number.")
 
-    # All three inputs must also be positive.
+    # All core inputs must also be positive (daily loss can be zero).
     if entry_price <= 0:
         raise ValueError("Entry price must be greater than zero.")
 
@@ -42,33 +52,52 @@ def calculate_position_size(
     if account_balance <= 0:
         raise ValueError("Account balance must be greater than zero.")
 
+    if daily_loss < 0:
+        raise ValueError("Daily loss cannot be negative.")
+
+    if starting_balance <= 0:
+        raise ValueError("Starting balance must be greater than zero.")
+
     # The entry and stop-loss prices must be different.
     stop_distance = abs(entry_price - stop_loss_price)
 
     if stop_distance == 0:
         raise ValueError("Entry and stop-loss prices must be different.")
 
-    # Calculate the maximum permitted risk for one new trade.
+    positions = open_positions or []
+
     individual_risk_limit = calculate_max_trade_risk(account_balance)
-
-    # Calculate how much of the total open-risk allowance is already used.
     total_risk_limit = calculate_max_total_open_risk(account_balance)
-
-    current_open_risk = calculate_open_risk(open_positions or [])
+    current_open_risk = calculate_open_risk(positions)
 
     remaining_open_risk = total_risk_limit - current_open_risk
+    remaining_daily_risk = calculate_remaining_daily_budget(
+        realized_daily_loss=daily_loss,
+        open_positions=positions,
+        starting_balance=starting_balance,
+    )
 
-    # Do not recommend a positive quantity if no risk budget remains.
-    if remaining_open_risk <= 0:
-        return 0.0
-
-    # The trade must fit within BOTH risk limits.
     permitted_risk = min(
         individual_risk_limit,
         remaining_open_risk,
+        remaining_daily_risk,
     )
 
-    # Convert the permitted monetary risk into a quantity.
+    # Do not recommend a positive quantity if no risk budget remains.
+    if permitted_risk <= 0.0:
+        return 0.0
+
+    # Candidate quantity from permitted risk and stop distance.
     quantity = permitted_risk / stop_distance
 
-    return quantity
+    # Post-calculation check using the same floating-point risk calculation
+    # used by calculate_trade_risk (abs(entry-stop)*quantity).
+    for _ in range(10000):
+        if quantity <= 0.0:
+            return 0.0
+        calculated_risk = abs(entry_price - stop_loss_price) * quantity
+        if calculated_risk <= permitted_risk:
+            return quantity
+        quantity = math.nextafter(quantity, 0.0)
+
+    return 0.0
