@@ -1,9 +1,9 @@
 import math
 from datetime import datetime, timezone
-from decimal import Decimal, getcontext
+from decimal import Decimal, ROUND_HALF_UP, getcontext, localcontext
 from itertools import count
 
-from config.instrument import EURUSD_SPEC, InstrumentSpec, normalize_price
+from config.instrument import EURUSD_SPEC, InstrumentSpec, is_price_on_tick, normalize_price
 from config.settings import INITIAL_BALANCE
 from portfolio.account_manager import Account, open_position
 from risk.position_sizer import calculate_position_size
@@ -26,6 +26,22 @@ PIP_SIZE = 0.0001
 GRID_SPACING_PIPS = 10
 
 getcontext().prec = 50
+
+
+def _normalize_price_to_tick_decimal(price, instrument: InstrumentSpec) -> Decimal:
+    """Return a canonical tick-normalized price representation for comparisons/recording."""
+    if isinstance(price, Decimal):
+        price_dec = price
+    else:
+        price_dec = Decimal(str(price))
+
+    tick = instrument.tick_size
+    quant = Decimal("1").scaleb(-instrument.price_digits)
+    with localcontext() as ctx:
+        ctx.prec = 28
+        ctx.rounding = ROUND_HALF_UP
+        ticks = (price_dec / tick).to_integral_value(rounding=ROUND_HALF_UP)
+        return (ticks * tick).quantize(quant, rounding=ROUND_HALF_UP)
 
 
 def _fit_quantity_to_constraints(
@@ -175,9 +191,16 @@ def place_simulated_order(
     if not math.isfinite(grid_spacing_pips) or grid_spacing_pips <= 0:
         raise ValueError("Grid spacing must be a finite number greater than zero.")
 
-    # Calculate the stop-loss from the entry price and grid spacing.
+    # Determine canonical accepted execution price only for on-tick inputs.
+    # Off-tick prices are rejected (no silent rounding to a different fill price).
+    execution_price = price
+    price_on_tick = is_price_on_tick(price, instrument)
+    if price_on_tick:
+        execution_price = float(_normalize_price_to_tick_decimal(price, instrument))
+
+    # Calculate the stop-loss from the (accepted/canonical) execution price and grid spacing.
     stop_distance_pips = Decimal(str(grid_spacing_pips)) * instrument.pip_size
-    price_dec = Decimal(str(price))
+    price_dec = Decimal(str(execution_price))
 
     if action == "BUY":
         raw_stop_loss = price_dec - stop_distance_pips
@@ -190,22 +213,32 @@ def place_simulated_order(
         raise ValueError("Stop-loss price must be greater than zero.")
 
     # A grid level cannot open another position while one remains open at that level.
-    level_occupied = any(
-        abs(position.entry_price - price) <= float(instrument.tick_size) / 10
-        for position in account.open_positions
-    )
+    # Use canonical instrument-aware tick-level identity for occupancy comparisons.
+    level_occupied = False
+    if price_on_tick:
+        requested_level = _normalize_price_to_tick_decimal(execution_price, instrument)
+        level_occupied = any(
+            _normalize_price_to_tick_decimal(position.entry_price, instrument)
+            == requested_level
+            for position in account.open_positions
+        )
 
     effective_quantity = requested_quantity if requested_quantity is not None else 0.0
     approved = False
     position_id = None
 
-    if level_occupied:
+    if not price_on_tick:
+        # Reject off-tick entry at the execution boundary before sizing/risk approval.
+        # Preserve existing rejection recording semantics (requested price/quantity shape).
+        effective_quantity = 0.0 if requested_quantity is None else requested_quantity
+        approved = False
+    elif level_occupied:
         # Preserve occupancy-first rejection before sizing/risk approval.
         effective_quantity = 0.0 if requested_quantity is None else requested_quantity
         approved = False
     else:
         safe_quantity = calculate_position_size(
-            entry_price=price,
+            entry_price=execution_price,
             stop_loss_price=stop_loss_price,
             account_balance=account.balance,
             open_positions=account.open_positions,
@@ -225,7 +258,7 @@ def place_simulated_order(
             effective_quantity = _fit_quantity_to_constraints(
                 quantity=candidate_quantity,
                 requested_quantity=requested_quantity,
-                entry_price=price,
+                entry_price=execution_price,
                 stop_loss_price=stop_loss_price,
                 daily_loss=daily_loss,
                 starting_balance=starting_balance,
@@ -236,7 +269,7 @@ def place_simulated_order(
             if effective_quantity <= 0.0:
                 approved = False
             else:
-                stop_distance = abs(price - stop_loss_price)
+                stop_distance = abs(execution_price - stop_loss_price)
                 remaining_daily = calculate_remaining_daily_budget(
                     realized_daily_loss=daily_loss,
                     open_positions=account.open_positions,
@@ -250,7 +283,7 @@ def place_simulated_order(
                 else:
                     approved = can_open_trade(
                         daily_loss=daily_loss,
-                        entry_price=price,
+                        entry_price=execution_price,
                         stop_loss_price=stop_loss_price,
                         quantity=effective_quantity,
                         starting_balance=starting_balance,
@@ -259,11 +292,12 @@ def place_simulated_order(
                     )
 
     if approved:
-        # Create an open position in the simulated account.
+        # Create an open position in the simulated account using the accepted
+        # canonical execution price (same as risk/order/stop-loss calculations).
         position = open_position(
             account=account,
             action=action,
-            entry_price=price,
+            entry_price=execution_price,
             quantity=effective_quantity,
             stop_loss_price=stop_loss_price,
         )
@@ -271,10 +305,13 @@ def place_simulated_order(
         position_id = position.position_id
 
     # Record whether the order was accepted or rejected.
+    # Accepted records store the canonical execution price; rejected records preserve
+    # the requested price per existing contract (including off-tick rejections).
+    recorded_price = execution_price if approved else price
     order = {
         "order_id": next(_order_id_counter),
         "action": action,
-        "price": price,
+        "price": recorded_price,
         "quantity": effective_quantity,
         "stop_loss": stop_loss_price,
         "status": "SIMULATED" if approved else "REJECTED",

@@ -380,21 +380,24 @@ def test_normalized_stop_loss_consistent_for_risk_position_and_order_approved():
     spec_4dp = make_eurusd_4dp_spec()
     account = create_account(10.00)
 
-    # Boundary input that normalizes; normalized SL must drive approval, position, order.
+    # Accepted on-tick execution price: normalized SL must drive approval, position, order.
+    # (Stage 3.1 rejects off-tick entry prices rather than accepting/rounding them.)
     order = place_simulated_order(
         action="BUY",
-        price=1.08005,
+        price=1.0801,
         quantity=50,
         daily_loss=0.02,
         account=account,
         instrument=spec_4dp,
-        grid_spacing_pips=0.5,
+        grid_spacing_pips=10,
     )
 
     assert order["status"] == "SIMULATED"
     assert order["position_id"] is not None
-    assert order["stop_loss"] == pytest.approx(1.0800)
+    assert order["price"] == pytest.approx(1.0801)
+    assert order["stop_loss"] == pytest.approx(1.0791)
     assert len(account.open_positions) == 1
+    assert account.open_positions[0].entry_price == pytest.approx(order["price"])
     assert account.open_positions[0].stop_loss_price == pytest.approx(order["stop_loss"])
 
 
@@ -650,3 +653,247 @@ def test_explicit_cap_respects_nominal_remaining_daily_budget():
     stop_distance = abs(order["price"] - order["stop_loss"])
     assert stop_distance * order["quantity"] <= 0.05 + 0.0
     assert order["quantity"] == account.open_positions[-1].quantity
+
+
+# --- Stage 3.1: deterministic instrument-aware execution-boundary validation ---
+
+
+def test_valid_on_tick_entry_price_is_accepted_subject_to_risk_checks():
+    account = create_account(10.00)
+
+    order = place_simulated_order(
+        action="BUY",
+        price=1.07900,  # on tick for 5dp EURUSD
+        quantity=50,
+        daily_loss=0.02,
+        account=account,
+    )
+
+    assert order["status"] == "SIMULATED"
+    assert order["price"] == pytest.approx(1.07900)
+    assert order["position_id"] is not None
+    assert len(account.open_positions) == 1
+    assert account.open_positions[0].entry_price == pytest.approx(1.07900)
+
+
+@pytest.mark.parametrize(
+    "instrument,off_tick_price",
+    [
+        (EURUSD_SPEC, 1.079001),  # 5dp tick 0.00001
+        (make_eurusd_4dp_spec(), 1.08005),  # 4dp tick 0.0001
+    ],
+)
+def test_off_tick_entry_price_is_rejected(instrument, off_tick_price):
+    account = create_account(10.00)
+
+    order = place_simulated_order(
+        action="BUY",
+        price=off_tick_price,
+        quantity=50,
+        daily_loss=0.02,
+        account=account,
+        instrument=instrument,
+    )
+
+    assert order["status"] == "REJECTED"
+    assert order["position_id"] is None
+    assert account.open_positions == []
+
+
+@pytest.mark.parametrize("invalid_price", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_entry_price_is_rejected(invalid_price):
+    account = create_account(10.00)
+
+    with pytest.raises(ValueError):
+        place_simulated_order(
+            action="BUY",
+            price=invalid_price,
+            quantity=50,
+            daily_loss=0.02,
+            account=account,
+        )
+
+
+@pytest.mark.parametrize("invalid_price", [0, -1.08000])
+def test_non_positive_entry_price_is_rejected(invalid_price):
+    account = create_account(10.00)
+
+    with pytest.raises(ValueError):
+        place_simulated_order(
+            action="BUY",
+            price=invalid_price,
+            quantity=50,
+            daily_loss=0.02,
+            account=account,
+        )
+
+
+def test_equivalent_valid_price_representations_identify_same_occupancy_level():
+    account = create_account(10.00)
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=10,
+        stop_loss_price=1.07900,
+    )
+
+    # Equivalent on-tick representation (1.08 == 1.08000) must be treated as same level.
+    order = place_simulated_order(
+        action="SELL",
+        price=1.08,
+        quantity=10,
+        daily_loss=0.0,
+        account=account,
+    )
+
+    assert order["status"] == "REJECTED"
+    assert order["position_id"] is None
+    assert len(account.open_positions) == 1
+
+
+def test_existing_position_at_same_canonical_tick_level_blocks_new_position():
+    account = create_account(10.00)
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=10,
+        stop_loss_price=1.07900,
+    )
+
+    order = place_simulated_order(
+        action="SELL",
+        price=1.08000,  # same canonical tick level
+        quantity=10,
+        daily_loss=0.0,
+        account=account,
+    )
+
+    assert order["status"] == "REJECTED"
+    assert order["position_id"] is None
+    assert len(account.open_positions) == 1
+
+
+def test_different_tick_level_is_not_treated_as_occupying_requested_level():
+    account = create_account(10.00)
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=10,
+        stop_loss_price=1.07900,
+    )
+
+    order = place_simulated_order(
+        action="SELL",
+        price=1.08001,  # different tick level on 5dp instrument
+        quantity=10,
+        daily_loss=0.0,
+        account=account,
+    )
+
+    assert order["status"] == "SIMULATED"
+    assert order["position_id"] is not None
+    assert len(account.open_positions) == 2
+
+
+def test_rejected_off_tick_order_does_not_mutate_account_state_and_follows_record_contract():
+    account = create_account(10.00)
+    # Seed state that must remain unchanged on rejection.
+    open_position(
+        account=account,
+        action="BUY",
+        entry_price=1.07900,
+        quantity=10,
+        stop_loss_price=1.07800,
+    )
+    balance_before = account.balance
+    open_ids_before = [p.position_id for p in account.open_positions]
+    closed_before = list(account.closed_positions)
+    next_id_before = account.next_position_id
+    orders_before = len(simulated_orders)
+
+    order = place_simulated_order(
+        action="SELL",
+        price=1.08005,  # off-tick for 4dp instrument
+        quantity=10,
+        daily_loss=0.0,
+        account=account,
+        instrument=make_eurusd_4dp_spec(),
+    )
+
+    assert order["status"] == "REJECTED"
+    assert order["position_id"] is None
+    assert order["action"] == "SELL"
+    assert order["price"] == pytest.approx(1.08005)
+    assert "stop_loss" in order
+    assert "quantity" in order
+    assert "order_id" in order
+    assert isinstance(order["timestamp"], str) and order["timestamp"]
+    assert len(simulated_orders) == orders_before + 1
+
+    assert account.balance == pytest.approx(balance_before)
+    assert [p.position_id for p in account.open_positions] == open_ids_before
+    assert account.closed_positions == closed_before
+    assert account.next_position_id == next_id_before
+
+
+def test_risk_stop_loss_position_and_order_use_same_accepted_execution_price():
+    from risk.risk_manager import calculate_trade_risk
+
+    account = create_account(10.00)
+    execution_price = 1.08000  # on-tick accepted price
+
+    order = place_simulated_order(
+        action="BUY",
+        price=execution_price,
+        quantity=20,
+        daily_loss=0.0,
+        account=account,
+    )
+
+    assert order["status"] == "SIMULATED"
+    assert order["position_id"] is not None
+    assert order["price"] == pytest.approx(execution_price)
+
+    position = account.open_positions[0]
+    assert position.entry_price == pytest.approx(execution_price)
+    assert position.entry_price == pytest.approx(order["price"])
+    assert position.stop_loss_price == pytest.approx(order["stop_loss"])
+
+    risk_from_order = calculate_trade_risk(order["price"], order["stop_loss"], order["quantity"])
+    risk_from_position = calculate_trade_risk(
+        position.entry_price, position.stop_loss_price, position.quantity
+    )
+    assert risk_from_order == pytest.approx(risk_from_position)
+
+
+def test_four_decimal_instrument_on_tick_accepted_off_tick_rejected():
+    spec_4dp = make_eurusd_4dp_spec()
+
+    accepted_account = create_account(10.00)
+    accepted = place_simulated_order(
+        action="BUY",
+        price=1.0800,  # on tick for 4dp
+        quantity=20,
+        daily_loss=0.0,
+        account=accepted_account,
+        instrument=spec_4dp,
+    )
+    assert accepted["status"] == "SIMULATED"
+    assert accepted["price"] == pytest.approx(1.0800)
+    assert accepted_account.open_positions[0].entry_price == pytest.approx(1.0800)
+
+    rejected_account = create_account(10.00)
+    rejected = place_simulated_order(
+        action="BUY",
+        price=1.08005,  # off tick for 4dp
+        quantity=20,
+        daily_loss=0.0,
+        account=rejected_account,
+        instrument=spec_4dp,
+    )
+    assert rejected["status"] == "REJECTED"
+    assert rejected["position_id"] is None
+    assert rejected_account.open_positions == []
