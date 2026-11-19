@@ -1,4 +1,5 @@
 import math
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 
 from config.instrument import EURUSD_SPEC, InstrumentSpec
 from config.settings import INITIAL_BALANCE
@@ -7,7 +8,8 @@ from portfolio.account_manager import create_account
 from strategy.grid_strategy import (
     GridSettings,
     calculate_grid_levels,
-    generate_grid_signals,
+    get_ohlc_touch_candidate,
+    is_level_touched,
 )
 from execution.order_manager import (
     place_simulated_order,
@@ -17,6 +19,22 @@ from backtesting.backtest_engine import (
     calculate_exit_prices,
     manage_position_exit,
 )
+
+
+def _normalize_to_tick_decimal(value, instrument: InstrumentSpec) -> Decimal:
+    """Normalize a price to the instrument tick grid for deterministic comparisons."""
+    if isinstance(value, Decimal):
+        price_dec = value
+    else:
+        price_dec = Decimal(str(value))
+    tick = instrument.tick_size
+    quant = Decimal("1").scaleb(-instrument.price_digits)
+    with localcontext() as ctx:
+        ctx.prec = 28
+        ctx.rounding = ROUND_HALF_UP
+        ticks = (price_dec / tick).to_integral_value(rounding=ROUND_HALF_UP)
+        normalized = (ticks * tick).quantize(quant, rounding=ROUND_HALF_UP)
+    return normalized
 
 
 def run_simulation(
@@ -79,24 +97,42 @@ def run_simulation(
     # Preserve any daily loss that existed before this simulation.
     initial_daily_loss = daily_loss
 
-    # Process each candle after the first.
+    # Process each candle after the first using OHLC conservative touch rules.
+    # For each candle: exits -> realized daily loss -> entry eligibility/candidate
+    # evaluation (gap/direction/fresh-touch/single-candidate via strategy helpers,
+    # then TP/SL uncertainty and same-candle re-entry guards) -> risk/occupancy
+    # checked order submission.
     for index in range(1, len(data)):
+        previous_row = data.iloc[index - 1]
         candle = data.iloc[index]
 
+        previous_candle = {
+            "open": float(previous_row["open"]),
+            "high": float(previous_row["high"]),
+            "low": float(previous_row["low"]),
+            "close": float(previous_row["close"]),
+        }
+        current_candle = {
+            "open": float(candle["open"]),
+            "high": float(candle["high"]),
+            "low": float(candle["low"]),
+            "close": float(candle["close"]),
+        }
+
         candle_time = candle["time"].isoformat()
-        candle_high = float(candle["high"])
-        candle_low = float(candle["low"])
+        candle_high = current_candle["high"]
+        candle_low = current_candle["low"]
 
-        # Step 1: Manage positions that existed before this candle.
-        # Copy the list because closing a position modifies the original.
+        # Step 1: Process exits first using candle high/low.
+        # Record normalized levels of positions closed during this candle so they
+        # cannot be reopened in the same candle (same-candle re-entry protection).
+        closed_levels_this_candle = set()
         for position in list(account.open_positions):
-
             if position.stop_loss_price is None:
                 raise ValueError(
                     f"Position {position.position_id} has no stop-loss."
                 )
 
-            # Calculate the corresponding take-profit price.
             exit_prices = calculate_exit_prices(
                 action=position.action,
                 entry_price=position.entry_price,
@@ -104,7 +140,6 @@ def run_simulation(
                 instrument=instrument,
             )
 
-            # Use the position's recorded stop-loss.
             exit_result = manage_position_exit(
                 account=account,
                 position_id=position.position_id,
@@ -115,50 +150,80 @@ def run_simulation(
             )
 
             if exit_result is not None:
-                # Include the historical time and exit reason in the report.
+                closed_levels_this_candle.add(
+                    _normalize_to_tick_decimal(position.entry_price, instrument)
+                )
                 exits_found.append({
                     **exit_result,
                     "time": candle_time,
                 })
 
         # Step 2: Recalculate daily loss after position closures.
-        # Profits reduce the accumulated loss; losses increase it.
         realized_pnl = account.balance - initial_balance
-
         current_daily_loss = max(
             0.0,
             initial_daily_loss - realized_pnl,
         )
 
-        # Step 3: Generate signals from consecutive closing prices.
-        previous_price = float(data.iloc[index - 1]["close"])
-        current_price = float(candle["close"])
-
-        signals = generate_grid_signals(
-            previous_price=previous_price,
-            current_price=current_price,
+        # Steps 3-6: Strategy-level OHLC candidate selection.
+        # Helpers enforce gap suppression, direction/ambiguity, fresh actionable
+        # touch, and single-candidate suppression using previous/current candles.
+        candidate = get_ohlc_touch_candidate(
+            previous_candle=previous_candle,
+            current_candle=current_candle,
             grid_levels=grid_levels,
+            instrument=instrument,
         )
 
-        # Step 4: Submit signals to the risk-checked order manager.
-        for signal in signals:
-            signal_record = {
-                **signal,
-                "time": candle_time,
-            }
+        if candidate is None:
+            continue
 
-            signals_found.append(signal_record)
+        candidate_price = candidate["price"]
+        candidate_action = candidate["action"]
+        candidate_level_n = _normalize_to_tick_decimal(candidate_price, instrument)
 
-            place_simulated_order(
-                action=signal["action"],
-                price=signal["price"],
-                quantity=quantity,
-                daily_loss=current_daily_loss,
-                account=account,
-                starting_balance=initial_balance,
-                instrument=instrument,
-                grid_spacing_pips=grid_settings.grid_spacing_pips,
-            )
+        # Step 7: Suppress entry if candidate TP or SL is touched in this candle.
+        exit_levels = calculate_exit_prices(
+            action=candidate_action,
+            entry_price=candidate_price,
+            grid_spacing_pips=grid_settings.grid_spacing_pips,
+            instrument=instrument,
+        )
+        if is_level_touched(
+            candle_low,
+            candle_high,
+            exit_levels["take_profit"],
+            instrument=instrument,
+        ) or is_level_touched(
+            candle_low,
+            candle_high,
+            exit_levels["stop_loss"],
+            instrument=instrument,
+        ):
+            continue
+
+        # Step 8: Do not reopen a level closed during this same candle.
+        if candidate_level_n in closed_levels_this_candle:
+            continue
+
+        # Step 9: Submit candidate through existing risk/occupancy/order pipeline.
+        signal_record = {
+            "action": candidate_action,
+            "price": candidate_price,
+            "time": candle_time,
+        }
+        signals_found.append(signal_record)
+
+        place_simulated_order(
+            action=candidate_action,
+            price=candidate_price,
+            quantity=quantity,
+            daily_loss=current_daily_loss,
+            account=account,
+            starting_balance=initial_balance,
+            instrument=instrument,
+            grid_spacing_pips=grid_settings.grid_spacing_pips,
+        )
 
     # Include only orders created during this simulation.
     orders = simulated_orders[starting_order_count:]

@@ -195,3 +195,309 @@ def generate_grid_signals(
         })
 
     return signals
+
+
+# OHLC conservative touch-detection strategy API.
+#
+# Execution assumptions (Stage 1/2, pure strategy helpers):
+# - Reference price R is the previous candle close provided by the caller.
+# - All comparisons are performed on instrument-normalized, tick-consistent
+#   representations (Decimal values quantized to the instrument tick grid and
+#   price digits using ROUND_HALF_UP). No arbitrary float tolerances are used.
+# - Direction is classified from normalized R, low, high:
+#     DOWNWARD when low < R and high <= R
+#     UPWARD   when high > R and low >= R
+#     AMBIGUOUS otherwise (including straddles and boundary-indeterminate cases)
+# - A range touch is candle_low_n <= level_n <= candle_high_n.
+# - Gap-beyond-level suppression applies when open moves beyond R and any grid
+#   level lies in the gap interval (R, open] for up-gaps or [open, R) for
+#   down-gaps, including open == level (gap-to-level).
+# - A level is actionable only when: current range touches it, previous range
+#   did not physically touch it, level != R, and the candle is entry-eligible
+#   (not gapped, not ambiguous). Physical previous-range touch blocks repeats
+#   even if the previous candle was entry-suppressed.
+# - Duplicate normalized grid levels represent the same physical level and are
+#   treated deterministically; actionable results are canonicalized.
+# - If actionable touched count == 1, a single candidate is returned with
+#   BUY for downward and SELL for upward movement. If count is 0 or > 1, no
+#   candidate is returned (multiple actionable touches suppress all entries).
+# - These helpers are pure and stateless; callers supply previous/current candle
+#   data and must handle exits, TP/SL uncertainty, same-candle re-entry guards,
+#   occupancy, and risk checks in higher layers.
+
+
+def _validate_instrument_spec(instrument: InstrumentSpec) -> InstrumentSpec:
+    """Validate an instrument specification for deterministic price normalization."""
+    if not isinstance(instrument, InstrumentSpec):
+        raise ValueError("Instrument specification must be an InstrumentSpec.")
+    try:
+        tick = instrument.tick_size
+        price_digits = instrument.price_digits
+        pip_size = instrument.pip_size
+    except Exception as exc:
+        raise ValueError("Invalid instrument specification.") from exc
+
+    if isinstance(price_digits, bool) or not isinstance(price_digits, int):
+        raise ValueError("Invalid instrument specification.")
+    if price_digits < 0:
+        raise ValueError("Invalid instrument specification.")
+
+    for name, value in (
+        ("tick_size", tick),
+        ("pip_size", pip_size),
+    ):
+        dec = _to_decimal(value)
+        if not dec.is_finite():
+            raise ValueError("Invalid instrument specification.")
+        if dec <= 0:
+            raise ValueError("Invalid instrument specification.")
+
+    return instrument
+
+
+def _normalize_to_tick_decimal(value, instrument: InstrumentSpec) -> Decimal:
+    """Return a tick-consistent Decimal price for deterministic comparisons.
+
+    Rejects non-finite and non-positive prices and invalid instrument specs.
+    """
+    instrument = _validate_instrument_spec(instrument)
+    try:
+        price_dec = _to_decimal(value)
+    except Exception as exc:
+        raise ValueError("Price must be a finite number.") from exc
+
+    if not price_dec.is_finite():
+        raise ValueError("Price must be a finite number.")
+    if price_dec <= 0:
+        raise ValueError("Price must be greater than zero.")
+
+    tick = _to_decimal(instrument.tick_size)
+    quant = Decimal("1").scaleb(-instrument.price_digits)
+    with localcontext() as ctx:
+        ctx.prec = 28
+        ctx.rounding = ROUND_HALF_UP
+        ticks = (price_dec / tick).to_integral_value(rounding=ROUND_HALF_UP)
+        normalized = (ticks * tick).quantize(quant, rounding=ROUND_HALF_UP)
+    return normalized
+
+
+def classify_candle_direction(
+    reference_close,
+    candle_low,
+    candle_high,
+    instrument: InstrumentSpec = EURUSD_SPEC,
+) -> str:
+    """Classify candle movement relative to the previous close (reference)."""
+    instrument = _validate_instrument_spec(instrument)
+    r_n = _normalize_to_tick_decimal(reference_close, instrument)
+    low_n = _normalize_to_tick_decimal(candle_low, instrument)
+    high_n = _normalize_to_tick_decimal(candle_high, instrument)
+
+    if high_n < low_n:
+        raise ValueError("Candle high must be greater than or equal to low.")
+
+    if low_n < r_n and high_n <= r_n:
+        return "DOWNWARD"
+    if high_n > r_n and low_n >= r_n:
+        return "UPWARD"
+    return "AMBIGUOUS"
+
+
+def is_level_touched(
+    candle_low,
+    candle_high,
+    level,
+    instrument: InstrumentSpec = EURUSD_SPEC,
+) -> bool:
+    """Return True when the candle range touches the grid level."""
+    instrument = _validate_instrument_spec(instrument)
+    low_n = _normalize_to_tick_decimal(candle_low, instrument)
+    high_n = _normalize_to_tick_decimal(candle_high, instrument)
+    level_n = _normalize_to_tick_decimal(level, instrument)
+    if high_n < low_n:
+        raise ValueError("Candle high must be greater than or equal to low.")
+    return low_n <= level_n <= high_n
+
+
+def _normalize_grid_levels(
+    grid_levels: list[float],
+    instrument: InstrumentSpec,
+) -> list[Decimal]:
+    """Normalize grid levels and return unique physical levels deterministically."""
+    if grid_levels is None:
+        raise ValueError("Grid levels must be provided.")
+    normalized_levels = []
+    seen = set()
+    for level in grid_levels:
+        level_n = _normalize_to_tick_decimal(level, instrument)
+        if level_n in seen:
+            continue
+        seen.add(level_n)
+        normalized_levels.append(level_n)
+    # Deterministic canonical order for physical levels.
+    return sorted(normalized_levels)
+
+
+def has_gap_beyond_levels(
+    reference_close,
+    candle_open,
+    grid_levels: list[float],
+    instrument: InstrumentSpec = EURUSD_SPEC,
+) -> bool:
+    """Return True if the open gaps beyond any grid level relative to reference.
+
+    Gap intervals are (R, open] for up-gaps and [open, R) for down-gaps.
+    Opening exactly on a level in the gap interval is treated as gap-to-level
+    and suppresses new entries.
+    """
+    instrument = _validate_instrument_spec(instrument)
+    r_n = _normalize_to_tick_decimal(reference_close, instrument)
+    open_n = _normalize_to_tick_decimal(candle_open, instrument)
+
+    if open_n == r_n:
+        return False
+
+    levels_n = _normalize_grid_levels(grid_levels or [], instrument)
+    for level_n in levels_n:
+        if open_n > r_n and r_n < level_n <= open_n:
+            return True
+        if open_n < r_n and open_n <= level_n < r_n:
+            return True
+    return False
+
+
+def _get_candle_price(candle: dict, key: str):
+    """Read a candle price by key, supporting common OHLC field names."""
+    if candle is None or not isinstance(candle, dict):
+        raise ValueError("Candle must be a mapping of OHLC values.")
+    if key in candle:
+        return candle[key]
+    aliases = {
+        "open": ("Open", "o"),
+        "high": ("High", "h"),
+        "low": ("Low", "l"),
+        "close": ("Close", "c"),
+    }
+    for alias in aliases.get(key, ()):
+        if alias in candle:
+            return candle[alias]
+    raise KeyError(f"Candle is missing required field '{key}'.")
+
+
+def _normalize_candle(
+    candle: dict,
+    instrument: InstrumentSpec,
+    required: tuple[str, ...] = ("open", "high", "low", "close"),
+) -> dict[str, Decimal]:
+    """Normalize and validate required candle fields."""
+    normalized = {}
+    for field in required:
+        normalized[field] = _normalize_to_tick_decimal(
+            _get_candle_price(candle, field), instrument
+        )
+    if "high" in normalized and "low" in normalized and normalized["high"] < normalized["low"]:
+        raise ValueError("Candle high must be greater than or equal to low.")
+    return normalized
+
+
+def _is_candle_entry_eligible(
+    previous_candle: dict,
+    current_candle: dict,
+    grid_levels: list[float],
+    instrument: InstrumentSpec,
+) -> tuple[bool, str, Decimal]:
+    """Return eligibility, direction, and normalized reference for entry checks."""
+    instrument = _validate_instrument_spec(instrument)
+    prev_n = _normalize_candle(previous_candle, instrument)
+    curr_n = _normalize_candle(current_candle, instrument)
+    levels_n = _normalize_grid_levels(grid_levels or [], instrument)
+
+    r_n = prev_n["close"]
+    direction = classify_candle_direction(
+        r_n, curr_n["low"], curr_n["high"], instrument=instrument
+    )
+    if direction == "AMBIGUOUS":
+        return False, direction, r_n
+    if has_gap_beyond_levels(r_n, curr_n["open"], levels_n, instrument=instrument):
+        return False, direction, r_n
+    return True, direction, r_n
+
+
+def get_fresh_actionable_levels(
+    previous_candle: dict,
+    current_candle: dict,
+    grid_levels: list[float],
+    instrument: InstrumentSpec = EURUSD_SPEC,
+) -> list[float]:
+    """Return normalized grid levels that are freshly actionable on this candle.
+
+    A level is actionable only when the candle is entry-eligible (non-gapped,
+    unambiguous direction), the current range touches it, the previous range did
+    not physically touch it, and it is not equal to the reference (previous close).
+    Duplicate normalized levels count as one physical level.
+    """
+    instrument = _validate_instrument_spec(instrument)
+    prev_n = _normalize_candle(previous_candle, instrument)
+    curr_n = _normalize_candle(current_candle, instrument)
+    levels_n = _normalize_grid_levels(grid_levels or [], instrument)
+
+    r_n = prev_n["close"]
+    direction = classify_candle_direction(
+        r_n, curr_n["low"], curr_n["high"], instrument=instrument
+    )
+    if direction == "AMBIGUOUS":
+        return []
+    if has_gap_beyond_levels(r_n, curr_n["open"], levels_n, instrument=instrument):
+        return []
+
+    actionable_levels = []
+    for level_n in levels_n:
+        if level_n == r_n:
+            continue
+        prev_touched = prev_n["low"] <= level_n <= prev_n["high"]
+        curr_touched = curr_n["low"] <= level_n <= curr_n["high"]
+        if curr_touched and not prev_touched:
+            actionable_levels.append(float(level_n))
+
+    return actionable_levels
+
+
+def get_ohlc_touch_candidate(
+    previous_candle: dict,
+    current_candle: dict,
+    grid_levels: list[float],
+    instrument: InstrumentSpec = EURUSD_SPEC,
+) -> dict | None:
+    """Return a single BUY/SELL candidate for exactly one actionable touch.
+
+    Returns None when the candle is ineligible, or when the actionable touched
+    count is 0 or greater than 1 (multiple actionable touches suppress entries).
+    """
+    instrument = _validate_instrument_spec(instrument)
+    prev_n = _normalize_candle(previous_candle, instrument)
+    curr_n = _normalize_candle(current_candle, instrument)
+    levels_n = _normalize_grid_levels(grid_levels or [], instrument)
+
+    r_n = prev_n["close"]
+    direction = classify_candle_direction(
+        r_n, curr_n["low"], curr_n["high"], instrument=instrument
+    )
+    if direction == "AMBIGUOUS":
+        return None
+    if has_gap_beyond_levels(r_n, curr_n["open"], levels_n, instrument=instrument):
+        return None
+
+    actionable_levels = []
+    for level_n in levels_n:
+        if level_n == r_n:
+            continue
+        prev_touched = prev_n["low"] <= level_n <= prev_n["high"]
+        curr_touched = curr_n["low"] <= level_n <= curr_n["high"]
+        if curr_touched and not prev_touched:
+            actionable_levels.append(float(level_n))
+
+    if len(actionable_levels) != 1:
+        return None
+
+    action = "BUY" if direction == "DOWNWARD" else "SELL"
+    return {"action": action, "price": actionable_levels[0]}

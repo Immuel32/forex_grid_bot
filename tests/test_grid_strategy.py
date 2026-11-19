@@ -430,3 +430,428 @@ def test_calculate_grid_levels_allows_configuration_with_positive_lowest_level()
     assert levels[0] == pytest.approx(0.9010)
     assert levels[-1] == pytest.approx(1.0990)
     assert all(level > 0 for level in levels)
+
+
+# OHLC conservative touch-detection strategy API (Stage 1).
+from config.instrument import EURUSD_SPEC
+from strategy.grid_strategy import (
+    classify_candle_direction,
+    get_fresh_actionable_levels,
+    get_ohlc_touch_candidate,
+    has_gap_beyond_levels,
+    is_level_touched,
+)
+
+
+def test_ohlc_downward_candle_classification():
+    # low < reference and high <= reference => downward.
+    assert (
+        classify_candle_direction(
+            reference_close=1.08050,
+            candle_low=1.07940,
+            candle_high=1.08050,
+        )
+        == "DOWNWARD"
+    )
+
+
+def test_ohlc_upward_candle_classification():
+    # high > reference and low >= reference => upward.
+    assert (
+        classify_candle_direction(
+            reference_close=1.08050,
+            candle_low=1.08050,
+            candle_high=1.08160,
+        )
+        == "UPWARD"
+    )
+
+
+def test_ohlc_ambiguous_candle_classification_straddle():
+    # Straddle around reference => ambiguous, no new entries.
+    assert (
+        classify_candle_direction(
+            reference_close=1.08050,
+            candle_low=1.07980,
+            candle_high=1.08120,
+        )
+        == "AMBIGUOUS"
+    )
+
+
+@pytest.mark.parametrize(
+    "reference_close,candle_low,candle_high,expected",
+    [
+        # Exact boundary at reference: one-sided range is directional.
+        (1.08050, 1.07980, 1.08050, "DOWNWARD"),
+        (1.08050, 1.08050, 1.08120, "UPWARD"),
+        # No movement beyond reference on either side => ambiguous.
+        (1.08050, 1.08050, 1.08050, "AMBIGUOUS"),
+    ],
+)
+def test_ohlc_direction_exact_boundary_cases_relative_to_previous_close(
+    reference_close, candle_low, candle_high, expected
+):
+    assert (
+        classify_candle_direction(reference_close, candle_low, candle_high)
+        == expected
+    )
+
+
+def test_ohlc_range_touch_detection_including_exact_high_low_equality():
+    assert is_level_touched(1.07990, 1.08010, 1.08000) is True
+    assert is_level_touched(1.07990, 1.08000, 1.08000) is True  # exact high
+    assert is_level_touched(1.08000, 1.08010, 1.08000) is True  # exact low
+    assert is_level_touched(1.08001, 1.08010, 1.08000) is False
+    assert is_level_touched(1.07980, 1.07999, 1.08000) is False
+
+
+def test_ohlc_upward_and_downward_gap_detection():
+    grid_levels = [1.07900, 1.08000, 1.08100, 1.08200]
+    # Up-gap: open > reference and a level lies in (reference, open].
+    assert (
+        has_gap_beyond_levels(
+            reference_close=1.08000,
+            candle_open=1.08150,
+            grid_levels=grid_levels,
+        )
+        is True
+    )
+    # Down-gap: open < reference and a level lies in [open, reference).
+    assert (
+        has_gap_beyond_levels(
+            reference_close=1.08100,
+            candle_open=1.07950,
+            grid_levels=grid_levels,
+        )
+        is True
+    )
+    # No gap beyond any grid level.
+    assert (
+        has_gap_beyond_levels(
+            reference_close=1.08020,
+            candle_open=1.08030,
+            grid_levels=grid_levels,
+        )
+        is False
+    )
+
+
+def test_ohlc_gap_opening_exactly_on_grid_level_suppresses_entries():
+    grid_levels = [1.07900, 1.08000, 1.08100]
+    # Gap-to-level: open == level in gap interval => suppress entries.
+    assert (
+        has_gap_beyond_levels(
+            reference_close=1.08000,
+            candle_open=1.08100,
+            grid_levels=grid_levels,
+        )
+        is True
+    )
+    assert (
+        has_gap_beyond_levels(
+            reference_close=1.08100,
+            candle_open=1.08000,
+            grid_levels=grid_levels,
+        )
+        is True
+    )
+
+
+def test_ohlc_fresh_touch_detection_uses_previous_candle_range():
+    grid_levels = [1.07900, 1.08000, 1.08100]
+    previous_candle = {"open": 1.08040, "high": 1.08060, "low": 1.08020, "close": 1.08050}
+    # Downward, non-gapped candle touches 1.08000 for the first time.
+    current_candle = {"open": 1.08040, "high": 1.08050, "low": 1.07990, "close": 1.08010}
+    assert get_fresh_actionable_levels(
+        previous_candle, current_candle, grid_levels
+    ) == [1.08000]
+
+
+def test_ohlc_excludes_levels_equal_to_previous_close():
+    grid_levels = [1.07900, 1.08000, 1.08100]
+    previous_candle = {"open": 1.08020, "high": 1.08040, "low": 1.08010, "close": 1.08000}
+    # Candle touches 1.08000 but it equals reference/previous close => excluded.
+    current_candle = {"open": 1.08010, "high": 1.08020, "low": 1.07990, "close": 1.07995}
+    assert get_fresh_actionable_levels(
+        previous_candle, current_candle, grid_levels
+    ) == []
+
+
+def test_ohlc_excludes_levels_already_touched_by_previous_candle():
+    grid_levels = [1.07900, 1.08000, 1.08100]
+    # Previous range already touched 1.08000.
+    previous_candle = {"open": 1.08040, "high": 1.08050, "low": 1.07990, "close": 1.08030}
+    # Current range still touches 1.08000 but it is not a fresh touch.
+    current_candle = {"open": 1.08020, "high": 1.08030, "low": 1.07995, "close": 1.08010}
+    assert get_fresh_actionable_levels(
+        previous_candle, current_candle, grid_levels
+    ) == []
+
+
+def test_ohlc_zero_actionable_levels():
+    grid_levels = [1.07900, 1.08000, 1.08100]
+    previous_candle = {"open": 1.08040, "high": 1.08060, "low": 1.08030, "close": 1.08050}
+    # Downward but touches no grid level.
+    current_candle = {"open": 1.08045, "high": 1.08050, "low": 1.08030, "close": 1.08035}
+    assert (
+        get_ohlc_touch_candidate(previous_candle, current_candle, grid_levels) is None
+    )
+
+
+def test_ohlc_exactly_one_actionable_level():
+    grid_levels = [1.07900, 1.08000, 1.08100]
+    previous_candle = {"open": 1.08060, "high": 1.08070, "low": 1.08040, "close": 1.08050}
+    current_candle = {"open": 1.08040, "high": 1.08050, "low": 1.07990, "close": 1.08010}
+    candidate = get_ohlc_touch_candidate(previous_candle, current_candle, grid_levels)
+    assert candidate == {"action": "BUY", "price": 1.08000}
+
+
+def test_ohlc_multiple_actionable_levels_suppress_all_candidates():
+    grid_levels = [1.07800, 1.07900, 1.08000]
+    previous_candle = {"open": 1.08040, "high": 1.08060, "low": 1.08020, "close": 1.08050}
+    # Downward candle freshly touches 1.08000 and 1.07900 in same bar.
+    current_candle = {"open": 1.08040, "high": 1.08050, "low": 1.07890, "close": 1.07910}
+    assert get_fresh_actionable_levels(
+        previous_candle, current_candle, grid_levels
+    ) == [1.07900, 1.08000]
+    assert (
+        get_ohlc_touch_candidate(previous_candle, current_candle, grid_levels) is None
+    )
+
+
+def test_ohlc_buy_mapping_for_downward_movement():
+    grid_levels = [1.07900, 1.08000, 1.08100]
+    previous_candle = {"open": 1.08140, "high": 1.08150, "low": 1.08120, "close": 1.08130}
+    # Downward, single fresh touch of 1.08100.
+    current_candle = {"open": 1.08120, "high": 1.08130, "low": 1.08090, "close": 1.08105}
+    candidate = get_ohlc_touch_candidate(previous_candle, current_candle, grid_levels)
+    assert candidate is not None
+    assert candidate["action"] == "BUY"
+    assert candidate["price"] == 1.08100
+
+
+def test_ohlc_sell_mapping_for_upward_movement():
+    grid_levels = [1.07900, 1.08000, 1.08100]
+    previous_candle = {"open": 1.07960, "high": 1.07980, "low": 1.07940, "close": 1.07950}
+    # Upward, single fresh touch of 1.08000.
+    current_candle = {"open": 1.07960, "high": 1.08010, "low": 1.07950, "close": 1.07990}
+    candidate = get_ohlc_touch_candidate(previous_candle, current_candle, grid_levels)
+    assert candidate is not None
+    assert candidate["action"] == "SELL"
+    assert candidate["price"] == 1.08000
+
+
+def test_ohlc_deterministic_instrument_aware_price_comparisons():
+    spec_5dp = EURUSD_SPEC
+    # 1.234565 is a half-tick boundary at 5dp and normalizes to 1.23457 (ROUND_HALF_UP).
+    assert (
+        classify_candle_direction(
+            reference_close=1.234565,
+            candle_low=1.23450,
+            candle_high=1.234565,
+            instrument=spec_5dp,
+        )
+        == "DOWNWARD"
+    )
+    assert is_level_touched(1.23456, 1.234565, 1.23457, instrument=spec_5dp) is True
+
+    grid_levels = [1.23455, 1.23456, 1.23457]
+    previous_candle = {
+        "open": 1.23460,
+        "high": 1.23462,
+        "low": 1.23458,
+        "close": 1.234565,  # normalizes to 1.23457 (reference)
+    }
+    current_candle = {
+        "open": 1.23457,
+        "high": 1.234565,  # normalizes to 1.23457
+        "low": 1.234555,   # normalizes to 1.23456
+        "close": 1.23456,
+    }
+    # 1.23457 equals normalized reference so it is excluded; 1.23456 is a fresh touch.
+    candidate = get_ohlc_touch_candidate(
+        previous_candle, current_candle, grid_levels, instrument=spec_5dp
+    )
+    assert candidate == {"action": "BUY", "price": 1.23456}
+
+
+# Stage 2 hardening for OHLC strategy helpers.
+
+SPEC_4DP = make_eurusd_4dp_spec()
+
+
+@pytest.mark.parametrize(
+    "func,kwargs",
+    [
+        (
+            classify_candle_direction,
+            {"reference_close": float("nan"), "candle_low": 1.0790, "candle_high": 1.0800},
+        ),
+        (
+            classify_candle_direction,
+            {"reference_close": 1.0800, "candle_low": float("inf"), "candle_high": 1.0800},
+        ),
+        (
+            classify_candle_direction,
+            {"reference_close": 1.0800, "candle_low": 1.0790, "candle_high": -1.0},
+        ),
+        (
+            classify_candle_direction,
+            {"reference_close": 0.0, "candle_low": 1.0790, "candle_high": 1.0800},
+        ),
+        (
+            is_level_touched,
+            {"candle_low": 1.0790, "candle_high": 1.0800, "level": float("-inf")},
+        ),
+        (
+            is_level_touched,
+            {"candle_low": 1.0790, "candle_high": 1.0800, "level": 0.0},
+        ),
+        (
+            has_gap_beyond_levels,
+            {"reference_close": float("nan"), "candle_open": 1.0810, "grid_levels": [1.0800]},
+        ),
+        (
+            has_gap_beyond_levels,
+            {"reference_close": 1.0800, "candle_open": -1.0, "grid_levels": [1.0810]},
+        ),
+    ],
+)
+def test_ohlc_helpers_reject_non_finite_or_non_positive_prices(func, kwargs):
+    with pytest.raises(ValueError):
+        func(**kwargs)
+
+
+def test_ohlc_helpers_reject_invalid_instrument_specification():
+    with pytest.raises((TypeError, ValueError, AttributeError)):
+        classify_candle_direction(
+            reference_close=1.0805,
+            candle_low=1.0795,
+            candle_high=1.0805,
+            instrument=None,
+        )
+    with pytest.raises((TypeError, ValueError, AttributeError)):
+        has_gap_beyond_levels(
+            reference_close=1.0800,
+            candle_open=1.0815,
+            grid_levels=[1.0810],
+            instrument=object(),
+        )
+
+
+def test_get_fresh_actionable_levels_rejects_invalid_candle_structure_high_below_low():
+    previous_candle = {"open": 1.0804, "high": 1.0806, "low": 1.0802, "close": 1.0805}
+    current_candle = {"open": 1.0804, "high": 1.0799, "low": 1.0805, "close": 1.0801}
+    with pytest.raises(ValueError):
+        get_fresh_actionable_levels(previous_candle, current_candle, [1.0800])
+
+
+def test_get_fresh_actionable_levels_rejects_missing_candle_fields_clearly():
+    previous_candle = {"open": 1.0804, "high": 1.0806, "low": 1.0802}  # missing close
+    current_candle = {"open": 1.0804, "high": 1.0805, "low": 1.0799, "close": 1.0801}
+    with pytest.raises((KeyError, ValueError)):
+        get_fresh_actionable_levels(previous_candle, current_candle, [1.0800])
+
+    previous_candle = {"open": 1.0804, "high": 1.0806, "low": 1.0802, "close": 1.0805}
+    current_candle = {"open": 1.0804, "low": 1.0799, "close": 1.0801}  # missing high
+    with pytest.raises((KeyError, ValueError)):
+        get_fresh_actionable_levels(previous_candle, current_candle, [1.0800])
+
+
+def test_get_fresh_actionable_levels_rejects_invalid_grid_levels():
+    previous_candle = {"open": 1.0804, "high": 1.0806, "low": 1.0802, "close": 1.0805}
+    current_candle = {"open": 1.0804, "high": 1.0805, "low": 1.0799, "close": 1.0801}
+    with pytest.raises(ValueError):
+        get_fresh_actionable_levels(previous_candle, current_candle, [1.0800, float("nan")])
+    with pytest.raises(ValueError):
+        get_fresh_actionable_levels(previous_candle, current_candle, [0.0])
+
+
+def test_duplicate_normalized_grid_levels_do_not_count_as_multiple_physical_levels():
+    previous_candle = {"open": 1.0806, "high": 1.0807, "low": 1.0804, "close": 1.0805}
+    # Downward, single fresh physical touch of 1.0800.
+    current_candle = {"open": 1.0804, "high": 1.0805, "low": 1.0799, "close": 1.0801}
+    grid_levels = [1.0800, 1.0800]
+    assert get_fresh_actionable_levels(previous_candle, current_candle, grid_levels) == [
+        1.0800
+    ]
+    assert get_ohlc_touch_candidate(
+        previous_candle, current_candle, grid_levels
+    ) == {"action": "BUY", "price": 1.0800}
+
+
+def test_unsorted_grid_levels_have_deterministic_actionable_behavior():
+    previous_candle = {"open": 1.0806, "high": 1.0807, "low": 1.0804, "close": 1.0805}
+    # Downward candle freshly touches two physical levels (1.0790 and 1.0800).
+    current_candle = {"open": 1.0804, "high": 1.0805, "low": 1.0789, "close": 1.0791}
+    unsorted_levels = [1.0800, 1.0780, 1.0790]
+    # Both levels must be recognized as actionable regardless of input order, so
+    # multiple-actionable suppression applies deterministically.
+    assert get_fresh_actionable_levels(
+        previous_candle, current_candle, unsorted_levels
+    ) == get_fresh_actionable_levels(
+        previous_candle, current_candle, sorted(unsorted_levels)
+    )
+    assert (
+        get_ohlc_touch_candidate(previous_candle, current_candle, unsorted_levels)
+        is None
+    )
+
+
+def test_ohlc_helpers_support_four_decimal_instrument():
+    grid_levels = [1.0790, 1.0800, 1.0810]
+    assert (
+        classify_candle_direction(
+            reference_close=1.0800,
+            candle_low=1.0794,
+            candle_high=1.0800,
+            instrument=SPEC_4DP,
+        )
+        == "DOWNWARD"
+    )
+    assert (
+        classify_candle_direction(
+            reference_close=1.0800,
+            candle_low=1.0800,
+            candle_high=1.0806,
+            instrument=SPEC_4DP,
+        )
+        == "UPWARD"
+    )
+    assert is_level_touched(1.0799, 1.0800, 1.0800, instrument=SPEC_4DP) is True
+    assert (
+        has_gap_beyond_levels(
+            reference_close=1.0800,
+            candle_open=1.0810,
+            grid_levels=grid_levels,
+            instrument=SPEC_4DP,
+        )
+        is True
+    )
+    previous_candle = {"open": 1.0804, "high": 1.0805, "low": 1.0802, "close": 1.0804}
+    current_candle = {"open": 1.0803, "high": 1.0804, "low": 1.0799, "close": 1.0801}
+    assert get_fresh_actionable_levels(
+        previous_candle, current_candle, grid_levels, instrument=SPEC_4DP
+    ) == [1.0800]
+    assert get_ohlc_touch_candidate(
+        previous_candle, current_candle, grid_levels, instrument=SPEC_4DP
+    ) == {"action": "BUY", "price": 1.0800}
+
+
+def test_previous_physical_touch_blocks_repeat_even_if_previous_candle_was_ambiguous():
+    grid_levels = [1.0790, 1.0800, 1.0810]
+    # Previous candle is ambiguous (straddles reference) but its range physically touches 1.0800.
+    previous_candle = {"open": 1.0801, "high": 1.0806, "low": 1.0799, "close": 1.0805}
+    current_candle = {"open": 1.0804, "high": 1.0805, "low": 1.0798, "close": 1.0801}
+    assert get_fresh_actionable_levels(previous_candle, current_candle, grid_levels) == []
+    assert get_ohlc_touch_candidate(previous_candle, current_candle, grid_levels) is None
+
+
+def test_previous_physical_touch_blocks_repeat_even_if_previous_candle_was_gap_suppressed():
+    grid_levels = [1.0790, 1.0800, 1.0810]
+    # Previous candle gaps beyond 1.0810 (entry-suppressed) but range touches 1.0800.
+    previous_candle = {"open": 1.0810, "high": 1.0812, "low": 1.0799, "close": 1.0806}
+    current_candle = {"open": 1.0804, "high": 1.0805, "low": 1.0798, "close": 1.0801}
+    assert get_fresh_actionable_levels(previous_candle, current_candle, grid_levels) == []
+    assert get_ohlc_touch_candidate(previous_candle, current_candle, grid_levels) is None
