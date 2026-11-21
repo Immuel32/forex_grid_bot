@@ -1,12 +1,30 @@
 import math
+from decimal import Decimal, localcontext
 
+from config.broker_spec import (
+    BrokerSymbolSpec,
+    floor_volume_to_step,
+    is_volume_above_maximum,
+    is_volume_below_minimum,
+    is_volume_on_step,
+    validate_volume_finite_and_positive,
+)
 from config.settings import INITIAL_BALANCE
 from portfolio.account_manager import Position
+from risk.monetary import (
+    MonetaryContext,
+    QuantityMode,
+    calculate_trade_risk_money,
+    validate_monetary_context,
+)
 from risk.risk_manager import (
+    calculate_max_daily_loss,
     calculate_max_trade_risk,
     calculate_max_total_open_risk,
     calculate_open_risk,
     calculate_remaining_daily_budget,
+    validate_broker_position_quantity_state,
+    validate_legacy_position_quantity_state,
 )
 
 
@@ -65,6 +83,10 @@ def calculate_position_size(
         raise ValueError("Entry and stop-loss prices must be different.")
 
     positions = open_positions or []
+    # Legacy sizing only understands base-unit positions. Reject broker-mode or
+    # malformed positions before any quantity is interpreted.
+    for position in positions:
+        validate_legacy_position_quantity_state(position)
 
     individual_risk_limit = calculate_max_trade_risk(account_balance)
     total_risk_limit = calculate_max_total_open_risk(account_balance)
@@ -101,3 +123,191 @@ def calculate_position_size(
         quantity = math.nextafter(quantity, 0.0)
 
     return 0.0
+
+
+def _to_money_decimal(value, field_name: str) -> Decimal:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite number.")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{field_name} must be a finite number.")
+        dec = Decimal(str(value))
+    else:
+        try:
+            dec = Decimal(str(value))
+        except Exception as exc:
+            raise ValueError(f"{field_name} must be a finite number.") from exc
+    if not dec.is_finite():
+        raise ValueError(f"{field_name} must be a finite number.")
+    return dec
+
+
+def _validate_positive_money(value, field_name: str) -> Decimal:
+    dec = _to_money_decimal(value, field_name)
+    if dec <= 0:
+        raise ValueError(f"{field_name} must be greater than zero.")
+    return dec
+
+
+def _calculate_open_risk_money_broker(
+    positions: list[Position],
+    ctx: MonetaryContext,
+) -> Decimal:
+    total = Decimal("0")
+    for position in positions:
+        validate_broker_position_quantity_state(position)
+
+        if position.stop_loss_price is None:
+            raise ValueError(
+                f"Position {position.position_id} has no recorded stop-loss."
+            )
+
+        # Broker sizing uses canonical volume_lots exclusively. The float
+        # quantity mirror is compatibility-only and must never drive risk.
+        total += calculate_trade_risk_money(
+            entry_price=position.entry_price,
+            stop_loss_price=position.stop_loss_price,
+            quantity=position.volume_lots,
+            ctx=ctx,
+        )
+    return total
+
+
+def calculate_position_size_lots(
+    entry_price: float | Decimal,
+    stop_loss_price: float | Decimal,
+    account_balance: float | Decimal,
+    open_positions: list[Position] | None = None,
+    daily_loss: float | Decimal = 0.0,
+    starting_balance: float | Decimal = INITIAL_BALANCE,
+    broker_spec: BrokerSymbolSpec | None = None,
+    monetary_context: MonetaryContext | None = None,
+) -> Decimal:
+    """Calculate the maximum broker lot size allowed by risk budgets.
+
+    Returns a Decimal lot volume floored to broker volume_step. If no safe,
+    executable volume is available (including below-minimum result), returns
+    Decimal("0"). Never rounds up.
+
+    This is a Stage 3.2b.2 broker-aware sizing path. It does not modify
+    legacy calculate_position_size behavior.
+    """
+    if monetary_context is None:
+        if broker_spec is None:
+            raise ValueError("broker_spec or monetary_context is required.")
+        monetary_context = MonetaryContext(
+            mode=QuantityMode.BROKER_LOTS_MT5,
+            broker_spec=broker_spec,
+        )
+
+    monetary_context = validate_monetary_context(monetary_context)
+    if monetary_context.mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("calculate_position_size_lots requires BROKER_LOTS_MT5 mode.")
+
+    spec = monetary_context.broker_spec
+    if spec is None or not isinstance(spec, BrokerSymbolSpec):
+        raise ValueError("broker_spec must be a BrokerSymbolSpec.")
+
+    entry_dec = _validate_positive_money(entry_price, "Entry price")
+    stop_dec = _validate_positive_money(stop_loss_price, "Stop-loss price")
+    account_dec = _validate_positive_money(account_balance, "Account balance")
+    starting_dec = _validate_positive_money(starting_balance, "Starting balance")
+    daily_loss_dec = _to_money_decimal(daily_loss, "Daily loss")
+    if daily_loss_dec < 0:
+        raise ValueError("Daily loss cannot be negative.")
+
+    stop_distance = abs(entry_dec - stop_dec)
+    if stop_distance == 0:
+        raise ValueError("Entry and stop-loss prices must be different.")
+
+    positions = open_positions or []
+
+    # Risk policy limits are monetary USD amounts derived from existing settings.
+    individual_risk_limit = _validate_positive_money(
+        calculate_max_trade_risk(float(account_dec)),
+        "Individual risk limit",
+    ) if calculate_max_trade_risk(float(account_dec)) > 0 else Decimal("0")
+    total_risk_limit = _validate_positive_money(
+        calculate_max_total_open_risk(float(account_dec)),
+        "Total open risk limit",
+    ) if calculate_max_total_open_risk(float(account_dec)) > 0 else Decimal("0")
+
+    # Convert budget inputs through existing functions for policy consistency.
+    individual_risk_limit = _to_money_decimal(
+        calculate_max_trade_risk(float(account_dec)),
+        "Individual risk limit",
+    )
+    total_risk_limit = _to_money_decimal(
+        calculate_max_total_open_risk(float(account_dec)),
+        "Total open risk limit",
+    )
+    max_daily_loss = _to_money_decimal(
+        calculate_max_daily_loss(float(starting_dec)),
+        "Maximum daily loss",
+    )
+
+    current_open_risk = _calculate_open_risk_money_broker(positions, monetary_context)
+
+    remaining_open_risk = total_risk_limit - current_open_risk
+    remaining_daily_risk = max_daily_loss - daily_loss_dec - current_open_risk
+
+    with localcontext() as ctx:
+        ctx.prec = 28
+        permitted_risk = min(individual_risk_limit, remaining_open_risk, remaining_daily_risk)
+        if permitted_risk <= 0:
+            return Decimal("0")
+
+        risk_per_lot = stop_distance * spec.contract_size
+        if risk_per_lot <= 0:
+            return Decimal("0")
+
+        raw_lots = permitted_risk / risk_per_lot
+        floored_lots = floor_volume_to_step(raw_lots, spec)
+
+    # Invalid/below-min floored result is a safe no-trade outcome.
+    try:
+        validate_volume_finite_and_positive(floored_lots)
+    except ValueError:
+        return Decimal("0")
+
+    if is_volume_below_minimum(floored_lots, spec):
+        return Decimal("0")
+
+    # Cap at maximum volume.
+    candidate = floored_lots
+    if is_volume_above_maximum(candidate, spec):
+        candidate = spec.volume_max
+
+    # Step down until final monetary risk fits all budgets and volume is valid.
+    for _ in range(100000):
+        try:
+            validate_volume_finite_and_positive(candidate)
+        except ValueError:
+            return Decimal("0")
+        if is_volume_below_minimum(candidate, spec):
+            return Decimal("0")
+        if is_volume_above_maximum(candidate, spec):
+            candidate = spec.volume_max
+        if not is_volume_on_step(candidate, spec):
+            candidate = floor_volume_to_step(candidate, spec)
+            continue
+
+        trade_risk = calculate_trade_risk_money(
+            entry_price=entry_dec,
+            stop_loss_price=stop_dec,
+            quantity=candidate,
+            ctx=monetary_context,
+        )
+
+        if (
+            trade_risk <= individual_risk_limit
+            and (current_open_risk + trade_risk) <= total_risk_limit
+            and (daily_loss_dec + current_open_risk + trade_risk) <= max_daily_loss
+        ):
+            return candidate
+
+        candidate = candidate - spec.volume_step
+
+    return Decimal("0")

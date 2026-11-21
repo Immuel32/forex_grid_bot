@@ -1,5 +1,7 @@
 import math
+from decimal import Decimal
 
+from config.quantity import QuantityMode
 from config.settings import (
     INITIAL_BALANCE,
     MAX_DAILY_LOSS_PERCENT,
@@ -88,12 +90,107 @@ def calculate_trade_risk(
     return abs(entry_price - stop_loss_price) * quantity
 
 
+def _position_id(position) -> str:
+    return str(getattr(position, "position_id", "?"))
+
+
+def validate_legacy_position_quantity_state(position: Position) -> None:
+    """Validate that a position is safe to interpret as LEGACY_BASE_UNITS.
+
+    Rejects incompatible modes and malformed/corrupted state before any quantity
+    is used in legacy risk or sizing calculations.
+    """
+    if not isinstance(position, Position):
+        raise ValueError("Open position must be a Position.")
+
+    mode = getattr(position, "quantity_mode", None)
+    if not isinstance(mode, QuantityMode):
+        raise ValueError(
+            f"Position {_position_id(position)} has invalid quantity_mode."
+        )
+    if mode is not QuantityMode.LEGACY_BASE_UNITS:
+        raise ValueError(
+            f"Position {_position_id(position)} has incompatible quantity_mode "
+            f"{mode.value}; legacy risk/sizing requires LEGACY_BASE_UNITS."
+        )
+
+    quantity = getattr(position, "quantity", None)
+    if isinstance(quantity, bool) or not isinstance(quantity, (int, float)):
+        raise ValueError(
+            f"Position {_position_id(position)} has invalid legacy quantity."
+        )
+    if not math.isfinite(quantity) or quantity <= 0:
+        raise ValueError(
+            f"Position {_position_id(position)} has invalid legacy quantity."
+        )
+
+    if getattr(position, "volume_lots", None) is not None:
+        raise ValueError(
+            f"Position {_position_id(position)} has malformed legacy state: "
+            "volume_lots must be None."
+        )
+
+
+def validate_broker_position_quantity_state(position: Position) -> None:
+    """Validate that a position is safe to interpret as BROKER_LOTS_MT5.
+
+    Broker sizing must use volume_lots exclusively. Reject incompatible modes,
+    missing/invalid volume_lots, and corrupted mirror state (e.g. via
+    object.__setattr__ bypasses).
+    """
+    if not isinstance(position, Position):
+        raise ValueError("Open position must be a Position.")
+
+    mode = getattr(position, "quantity_mode", None)
+    if not isinstance(mode, QuantityMode):
+        raise ValueError(
+            f"Position {_position_id(position)} has invalid quantity_mode."
+        )
+    if mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError(
+            f"Position {_position_id(position)} has incompatible quantity_mode "
+            f"{mode.value}; broker lot sizing requires BROKER_LOTS_MT5."
+        )
+
+    volume_lots = getattr(position, "volume_lots", None)
+    if isinstance(volume_lots, bool) or not isinstance(volume_lots, Decimal):
+        raise ValueError(
+            f"Position {_position_id(position)} has invalid broker volume_lots."
+        )
+    if not volume_lots.is_finite() or volume_lots <= 0:
+        raise ValueError(
+            f"Position {_position_id(position)} has invalid broker volume_lots."
+        )
+
+    quantity = getattr(position, "quantity", None)
+    if isinstance(quantity, bool) or not isinstance(quantity, (int, float)):
+        raise ValueError(
+            f"Position {_position_id(position)} has malformed broker state: "
+            "quantity mirror must be a finite number."
+        )
+    if not math.isfinite(quantity) or quantity <= 0:
+        raise ValueError(
+            f"Position {_position_id(position)} has malformed broker state: "
+            "quantity mirror must be a finite number."
+        )
+
+    # quantity is compatibility-only; it must stay synchronized with canonical
+    # volume_lots. Reject corrupted state rather than silently using it.
+    if float(volume_lots) != float(quantity):
+        raise ValueError(
+            f"Position {_position_id(position)} has malformed broker state: "
+            "quantity mirror does not match volume_lots."
+        )
+
+
 def calculate_open_risk(positions: list[Position]) -> float:
     """Calculate the combined planned risk of existing open positions."""
 
     total_risk = 0.0
 
     for position in positions:
+        validate_legacy_position_quantity_state(position)
+
         # Never assume an unknown stop-loss means zero risk.
         if position.stop_loss_price is None:
             raise ValueError(

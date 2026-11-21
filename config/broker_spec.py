@@ -193,3 +193,18 @@ def floor_volume_to_step(volume, spec: BrokerSymbolSpec) -> Decimal:
         floored = steps * spec.volume_step
 
     return floored
+
+
+# Verified Exness MT5 Standard / EURUSDm broker specification.
+# Only verified fields are included. Tick size and tick value are intentionally
+# omitted because they have not been verified.
+EURUSDm_EXNESS_STANDARD_SPEC = BrokerSymbolSpec(
+    symbol="EURUSDm",
+    contract_size=Decimal("100000"),
+    volume_min=Decimal("0.01"),
+    volume_max=Decimal("200"),
+    volume_step=Decimal("0.01"),
+    base_currency="EUR",
+    quote_currency="USD",
+    profit_currency="USD",
+)

@@ -534,3 +534,125 @@ def test_can_open_trade_rejects_when_trade_risk_exceeds_nominal_remaining_budget
         account_balance=10.00,
         open_positions=account.open_positions,
     ) is False
+
+# --- Stage 3.2b.2.1b: quantity-mode boundary guards ---
+
+from decimal import Decimal
+
+from config.quantity import QuantityMode
+from portfolio.account_manager import Position as PositionModel
+
+
+def make_legacy_position(**overrides):
+    data = dict(
+        position_id=1,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=20.0,
+        stop_loss_price=1.07900,
+        quantity_mode=QuantityMode.LEGACY_BASE_UNITS,
+        volume_lots=None,
+    )
+    data.update(overrides)
+    return PositionModel(**data)
+
+
+def make_broker_position(**overrides):
+    data = dict(
+        position_id=1,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=float(Decimal("0.01")),
+        stop_loss_price=1.07900,
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+        volume_lots=Decimal("0.01"),
+    )
+    data.update(overrides)
+    return PositionModel(**data)
+
+
+def test_calculate_open_risk_rejects_broker_mode_position():
+    # Safety invariant: broker lots must never be interpreted as legacy base units.
+    pos = make_broker_position()
+    with pytest.raises(ValueError, match="LEGACY_BASE_UNITS"):
+        calculate_open_risk([pos])
+
+
+def test_can_open_trade_rejects_broker_mode_open_position():
+    pos = make_broker_position()
+    with pytest.raises(ValueError, match="LEGACY_BASE_UNITS"):
+        can_open_trade(
+            daily_loss=0.0,
+            entry_price=1.08100,
+            stop_loss_price=1.08000,
+            quantity=10,
+            starting_balance=10.00,
+            account_balance=10.00,
+            open_positions=[pos],
+        )
+
+
+def test_calculate_remaining_daily_budget_rejects_broker_mode_position():
+    from risk.risk_manager import calculate_remaining_daily_budget
+
+    pos = make_broker_position()
+    with pytest.raises(ValueError, match="LEGACY_BASE_UNITS"):
+        calculate_remaining_daily_budget(
+            realized_daily_loss=0.0,
+            open_positions=[pos],
+            starting_balance=10.00,
+        )
+
+
+def test_legacy_risk_rejects_malformed_legacy_quantity_state():
+    pos = make_legacy_position()
+    # Simulate corrupted state that bypasses normal setters.
+    object.__setattr__(pos, "quantity", -1.0)
+    with pytest.raises(ValueError, match="invalid legacy quantity"):
+        calculate_open_risk([pos])
+
+
+def test_legacy_risk_rejects_malformed_legacy_volume_lots_state():
+    pos = make_legacy_position()
+    object.__setattr__(pos, "volume_lots", Decimal("0.01"))
+    with pytest.raises(ValueError, match="volume_lots must be None"):
+        calculate_open_risk([pos])
+
+
+def test_legacy_risk_rejects_object_setattr_corrupted_mode():
+    pos = make_legacy_position()
+    object.__setattr__(pos, "quantity_mode", "LEGACY_BASE_UNITS")
+    with pytest.raises(ValueError, match="invalid quantity_mode"):
+        calculate_open_risk([pos])
+
+
+# --- Stage 3.2b.2.1d: mixed-mode list coverage ---
+
+
+def test_calculate_open_risk_rejects_mixed_modes_regardless_of_order():
+    legacy = make_legacy_position(position_id=1)
+    broker = make_broker_position(position_id=2)
+    with pytest.raises(ValueError, match="LEGACY_BASE_UNITS"):
+        calculate_open_risk([legacy, broker])
+    with pytest.raises(ValueError, match="LEGACY_BASE_UNITS"):
+        calculate_open_risk([broker, legacy])
+
+
+def test_can_open_trade_rejects_mixed_modes_regardless_of_order():
+    legacy = make_legacy_position(position_id=1)
+    broker = make_broker_position(position_id=2)
+    with pytest.raises(ValueError, match="LEGACY_BASE_UNITS"):
+        can_open_trade(0.0, 1.08100, 1.08000, 10, 10.0, 10.0, [legacy, broker])
+    with pytest.raises(ValueError, match="LEGACY_BASE_UNITS"):
+        can_open_trade(0.0, 1.08100, 1.08000, 10, 10.0, 10.0, [broker, legacy])
+
+
+def test_remaining_daily_budget_rejects_mixed_modes_regardless_of_order():
+    from risk.risk_manager import calculate_remaining_daily_budget
+
+    legacy = make_legacy_position(position_id=1)
+    broker = make_broker_position(position_id=2)
+    with pytest.raises(ValueError, match="LEGACY_BASE_UNITS"):
+        calculate_remaining_daily_budget(0.0, [legacy, broker], 10.0)
+    with pytest.raises(ValueError, match="LEGACY_BASE_UNITS"):
+        calculate_remaining_daily_budget(0.0, [broker, legacy])

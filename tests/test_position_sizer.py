@@ -305,3 +305,79 @@ def test_risk_bases_documented_daily_vs_account_balance():
 
     assert quantity == pytest.approx(10.0)
     assert abs(1.0800 - 1.0790) * quantity <= 0.01 + 0.0
+
+
+# --- Stage 3.2b.2.1b: quantity-mode boundary guards ---
+
+from decimal import Decimal
+
+from config.quantity import QuantityMode
+from portfolio.account_manager import Position as PositionModel
+
+
+def make_legacy_position(**overrides):
+    data = dict(
+        position_id=1,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=20.0,
+        stop_loss_price=1.07900,
+        quantity_mode=QuantityMode.LEGACY_BASE_UNITS,
+        volume_lots=None,
+    )
+    data.update(overrides)
+    return PositionModel(**data)
+
+
+def make_broker_position(**overrides):
+    data = dict(
+        position_id=1,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=float(Decimal("0.01")),
+        stop_loss_price=1.07900,
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+        volume_lots=Decimal("0.01"),
+    )
+    data.update(overrides)
+    return PositionModel(**data)
+
+
+def test_legacy_sizing_rejects_broker_mode_position():
+    broker_pos = make_broker_position()
+    with pytest.raises(ValueError, match="LEGACY_BASE_UNITS"):
+        calculate_position_size(
+            entry_price=1.0810,
+            stop_loss_price=1.0800,
+            account_balance=10.00,
+            open_positions=[broker_pos],
+            daily_loss=0.0,
+            starting_balance=10.00,
+        )
+
+
+def test_legacy_sizing_rejects_malformed_broker_position_corrupted_by_setattr():
+    pos = make_legacy_position()
+    # Corrupt into an impossible mixed state after construction.
+    object.__setattr__(pos, "quantity_mode", QuantityMode.BROKER_LOTS_MT5)
+    with pytest.raises(ValueError):
+        calculate_position_size(
+            entry_price=1.0810,
+            stop_loss_price=1.0800,
+            account_balance=10.00,
+            open_positions=[pos],
+            daily_loss=0.0,
+            starting_balance=10.00,
+        )
+
+
+# --- Stage 3.2b.2.1d: mixed-mode list coverage ---
+
+
+def test_legacy_sizing_rejects_mixed_modes_regardless_of_order():
+    legacy = make_legacy_position(position_id=1)
+    broker = make_broker_position(position_id=2)
+    with pytest.raises(ValueError, match="LEGACY_BASE_UNITS"):
+        calculate_position_size(1.0810, 1.0800, 10.0, [legacy, broker], 0.0, 10.0)
+    with pytest.raises(ValueError, match="LEGACY_BASE_UNITS"):
+        calculate_position_size(1.0810, 1.0800, 10.0, [broker, legacy], 0.0, 10.0)
