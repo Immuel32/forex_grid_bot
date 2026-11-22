@@ -3,11 +3,30 @@ from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP, getcontext, localcontext
 from itertools import count
 
+from config.broker_spec import (
+    BrokerSymbolSpec,
+    is_volume_above_maximum,
+    is_volume_below_minimum,
+    is_volume_on_step,
+    validate_volume_finite_and_positive,
+)
 from config.instrument import EURUSD_SPEC, InstrumentSpec, is_price_on_tick, normalize_price
+from config.quantity import QuantityMode
 from config.settings import INITIAL_BALANCE
-from portfolio.account_manager import Account, open_position
-from risk.position_sizer import calculate_position_size
+from portfolio.account_manager import (
+    Account,
+    open_broker_position,
+    open_position,
+    validate_account_quantity_mode,
+)
+from risk.monetary import MonetaryContext, calculate_trade_risk_money, validate_monetary_context
+from risk.position_sizer import (
+    calculate_broker_open_risk_money,
+    calculate_position_size,
+    calculate_position_size_lots,
+)
 from risk.risk_manager import (
+    calculate_max_daily_loss,
     can_open_trade,
     calculate_max_trade_risk,
     calculate_max_total_open_risk,
@@ -21,11 +40,69 @@ _order_id_counter = count(1)
 # Store simulated orders while the program is running.
 simulated_orders = []
 
+# Store broker-aware simulated orders separately from legacy simulated orders.
+simulated_broker_orders = []
+
 # EUR/USD pip size. Ten pips equals 0.0010.
 PIP_SIZE = 0.0001
 GRID_SPACING_PIPS = 10
 
 getcontext().prec = 50
+
+
+def clear_simulated_broker_orders() -> None:
+    """Clear broker-aware simulated orders for test isolation."""
+    simulated_broker_orders.clear()
+
+
+def _utc_timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _record_broker_order(
+    *,
+    action: str,
+    price,
+    volume_lots,
+    stop_loss,
+    status: str,
+    position_id: int | None,
+    rejection_reason: str | None = None,
+) -> dict:
+    order = {
+        "order_id": next(_order_id_counter),
+        "quantity_mode": QuantityMode.BROKER_LOTS_MT5.value,
+        "volume_lots": volume_lots,
+        "action": action,
+        "price": price,
+        "stop_loss": stop_loss,
+        "status": status,
+        "position_id": position_id,
+        "timestamp": _utc_timestamp(),
+    }
+    if rejection_reason is not None:
+        order["rejection_reason"] = rejection_reason
+    simulated_broker_orders.append(order)
+    return order
+
+
+def _reject_broker_order(
+    *,
+    action: str,
+    price,
+    volume_lots,
+    stop_loss,
+    rejection_reason: str,
+) -> dict:
+    return _record_broker_order(
+        action=action,
+        price=price,
+        volume_lots=volume_lots,
+        stop_loss=stop_loss,
+        status="REJECTED",
+        position_id=None,
+        rejection_reason=rejection_reason,
+    )
 
 
 def _normalize_price_to_tick_decimal(price, instrument: InstrumentSpec) -> Decimal:
@@ -320,5 +397,361 @@ def place_simulated_order(
     }
 
     simulated_orders.append(order)
+
+    return order
+
+
+def _normalize_broker_action(action) -> str:
+    if not isinstance(action, str):
+        raise ValueError("Action must be BUY or SELL.")
+    normalized = action.upper()
+    if normalized not in ("BUY", "SELL"):
+        raise ValueError("Action must be BUY or SELL.")
+    return normalized
+
+
+def _is_finite_number(value) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _validate_broker_volume_lots_explicit(volume_lots, broker_spec: BrokerSymbolSpec) -> Decimal:
+    """Validate explicit broker volume without rounding/flooring."""
+    if isinstance(volume_lots, bool) or not isinstance(volume_lots, (int, float, Decimal)):
+        raise ValueError("volume_lots must be a finite number.")
+    volume_dec = validate_volume_finite_and_positive(volume_lots)
+    if is_volume_below_minimum(volume_dec, broker_spec):
+        raise ValueError(
+            f"volume_lots {volume_dec} is below broker minimum {broker_spec.volume_min}."
+        )
+    if is_volume_above_maximum(volume_dec, broker_spec):
+        raise ValueError(
+            f"volume_lots {volume_dec} is above broker maximum {broker_spec.volume_max}."
+        )
+    if not is_volume_on_step(volume_dec, broker_spec):
+        raise ValueError(
+            f"volume_lots {volume_dec} is not aligned to broker step {broker_spec.volume_step}."
+        )
+    return volume_dec
+
+
+def place_simulated_broker_order(
+    *,
+    action,
+    price,
+    account,
+    broker_spec,
+    quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+    volume_lots=None,
+    daily_loss=0.0,
+    starting_balance=INITIAL_BALANCE,
+    instrument: InstrumentSpec = EURUSD_SPEC,
+    grid_spacing_pips: float = GRID_SPACING_PIPS,
+) -> dict:
+    """Validate a broker-aware simulated order request and create a broker record.
+
+    Stage 3.2b.3b.2b behavior:
+    - validates request/account/price/occupancy
+    - explicit volume requests undergo broker monetary risk approval
+    - risk-approved explicit requests open a simulated broker-lot position
+    - automatic sizing (volume_lots=None) remains deferred with execution_not_implemented
+    - records broker orders in simulated_broker_orders
+    - never mutates account state on rejection
+    """
+    # Best-effort normalization for record fields.
+    record_action = action.upper() if isinstance(action, str) else str(action)
+    record_price = price
+    record_volume = None
+    record_stop_loss = None
+    account_mode_before = getattr(account, "quantity_mode", None) if isinstance(account, Account) else None
+
+    def reject(reason: str) -> dict:
+        if isinstance(account, Account):
+            # Stage 3.2b.3b.1 must not mutate account state.
+            account.quantity_mode = account_mode_before
+        return _reject_broker_order(
+            action=record_action if record_action in ("BUY", "SELL") else "INVALID",
+            price=record_price,
+            volume_lots=record_volume,
+            stop_loss=record_stop_loss,
+            rejection_reason=reason,
+        )
+
+    try:
+        normalized_action = _normalize_broker_action(action)
+    except ValueError:
+        return reject("invalid_action")
+    record_action = normalized_action
+
+    if not isinstance(account, Account):
+        return reject("invalid_account_type")
+
+    if not isinstance(broker_spec, BrokerSymbolSpec):
+        return reject("invalid_broker_spec")
+
+    if quantity_mode is not QuantityMode.BROKER_LOTS_MT5:
+        return reject("invalid_quantity_mode")
+
+    try:
+        monetary_context = validate_monetary_context(
+            MonetaryContext(mode=quantity_mode, broker_spec=broker_spec)
+        )
+    except ValueError:
+        return reject("invalid_monetary_context")
+    _ = monetary_context
+
+    if not isinstance(instrument, InstrumentSpec):
+        return reject("invalid_instrument")
+
+    if not _is_finite_number(price):
+        return reject("invalid_price")
+    if price <= 0:
+        return reject("invalid_price")
+
+    try:
+        if isinstance(daily_loss, bool) or not isinstance(daily_loss, (int, float, Decimal)):
+            raise ValueError("invalid_daily_loss")
+        if isinstance(daily_loss, Decimal):
+            daily_loss_dec = daily_loss
+        else:
+            if not math.isfinite(daily_loss):
+                raise ValueError("invalid_daily_loss")
+            daily_loss_dec = Decimal(str(daily_loss))
+        if not daily_loss_dec.is_finite() or daily_loss_dec < 0:
+            raise ValueError("invalid_daily_loss")
+    except Exception:
+        return reject("invalid_daily_loss")
+
+    if not _is_finite_number(starting_balance) or starting_balance <= 0:
+        return reject("invalid_starting_balance")
+
+    if not _is_finite_number(grid_spacing_pips) or grid_spacing_pips <= 0:
+        return reject("invalid_grid_spacing")
+
+    # Explicit volume is validated strictly and never rounded/floored.
+    # volume_lots=None means automatic sizing requested (not performed in this stage).
+    if volume_lots is not None:
+        try:
+            record_volume = _validate_broker_volume_lots_explicit(volume_lots, broker_spec)
+        except ValueError:
+            return reject("invalid_volume_lots")
+
+    # Account-mode validation must happen before any broker execution decision.
+    # validate_account_quantity_mode may establish mode for legacy-compatible
+    # unset-mode accounts; reject() restores account.quantity_mode.
+    try:
+        account_mode = validate_account_quantity_mode(account)
+    except ValueError as exc:
+        rejection_reason = "invalid_account_mode"
+        msg = str(exc)
+        # Corrupted broker position/risk state should be classified consistently
+        # as invalid_risk_state, while genuine account-mode/mixed-mode problems
+        # remain invalid_account_mode.
+        if "mixed position quantity modes" in msg:
+            rejection_reason = "invalid_account_mode"
+        elif "invalid quantity_mode" in msg:
+            rejection_reason = "invalid_account_mode"
+        elif account_mode_before is QuantityMode.BROKER_LOTS_MT5 or (
+            account_mode_before is None
+            and any(
+                getattr(position, "quantity_mode", None) is QuantityMode.BROKER_LOTS_MT5
+                for position in getattr(account, "open_positions", [])
+            )
+        ):
+            rejection_reason = "invalid_risk_state"
+        return reject(rejection_reason)
+    if account_mode is QuantityMode.LEGACY_BASE_UNITS:
+        return reject("legacy_account_mode")
+    if account_mode is not None and account_mode is not QuantityMode.BROKER_LOTS_MT5:
+        account.quantity_mode = account_mode_before
+        return reject("invalid_account_mode")
+
+    # Deterministic tick validation: reject off-tick entry prices.
+    try:
+        price_on_tick = is_price_on_tick(price, instrument)
+    except Exception:
+        return reject("invalid_price")
+    if not price_on_tick:
+        return reject("off_tick_price")
+
+    execution_price = float(_normalize_price_to_tick_decimal(price, instrument))
+    record_price = execution_price
+
+    try:
+        stop_distance_pips = Decimal(str(grid_spacing_pips)) * instrument.pip_size
+        price_dec = Decimal(str(execution_price))
+        if normalized_action == "BUY":
+            raw_stop_loss = price_dec - stop_distance_pips
+        else:
+            raw_stop_loss = price_dec + stop_distance_pips
+        stop_loss_price = normalize_price(raw_stop_loss, instrument)
+    except Exception:
+        return reject("invalid_stop_loss")
+
+    if not math.isfinite(stop_loss_price) or stop_loss_price <= 0:
+        return reject("invalid_stop_loss")
+    record_stop_loss = stop_loss_price
+
+    try:
+        requested_level = _normalize_price_to_tick_decimal(execution_price, instrument)
+        level_occupied = any(
+            _normalize_price_to_tick_decimal(position.entry_price, instrument) == requested_level
+            for position in account.open_positions
+        )
+    except Exception:
+        return reject("invalid_occupancy_state")
+    if level_occupied:
+        return reject("occupied_level")
+
+    # Stage 3.2b.3b.3a: automatic broker-lot sizing integration.
+    # volume_lots=None requests sizing from calculate_position_size_lots().
+    # Risk-approved explicit volume reuses the existing explicit-volume path.
+    if volume_lots is None:
+        try:
+            with localcontext() as sizing_ctx:
+                sizing_ctx.prec = 28
+                sized_volume = calculate_position_size_lots(
+                    entry_price=execution_price,
+                    stop_loss_price=stop_loss_price,
+                    account_balance=account.balance,
+                    open_positions=account.open_positions,
+                    daily_loss=daily_loss_dec,
+                    starting_balance=starting_balance,
+                    monetary_context=monetary_context,
+                )
+        except (ValueError, TypeError):
+            # Expected sizing/input/state validation failure from sizer or its
+            # risk/monetary dependencies. Reject safely with no mutation.
+            return reject("invalid_risk_state")
+        except Exception:
+            # Unexpected programming/runtime error: restore account mode and
+            # propagate; do not misclassify as an ordinary risk rejection.
+            if isinstance(account, Account):
+                account.quantity_mode = account_mode_before
+            raise
+
+        try:
+            record_volume = _validate_broker_volume_lots_explicit(sized_volume, broker_spec)
+        except ValueError:
+            # Zero, below-minimum, or invalid sizing result means no safe executable volume.
+            return reject("no_executable_volume")
+
+        # Keep account mode stable before final execution/mutation path below.
+        if isinstance(account, Account):
+            account.quantity_mode = account_mode_before
+
+    # Risk budget calculations use Decimal and must not widen policy limits.
+    with localcontext() as decimal_ctx:
+        decimal_ctx.prec = 28
+        try:
+            individual_limit = Decimal(str(calculate_max_trade_risk(float(account.balance))))
+            total_limit = Decimal(str(calculate_max_total_open_risk(float(account.balance))))
+            daily_limit = Decimal(str(calculate_max_daily_loss(float(starting_balance))))
+            if not individual_limit.is_finite() or individual_limit < 0:
+                raise ValueError("invalid individual limit")
+            if not total_limit.is_finite() or total_limit < 0:
+                raise ValueError("invalid total limit")
+            if not daily_limit.is_finite() or daily_limit < 0:
+                raise ValueError("invalid daily limit")
+        except Exception:
+            return reject("invalid_risk_state")
+
+        try:
+            proposed_risk = calculate_trade_risk_money(
+                execution_price,
+                stop_loss_price,
+                record_volume,
+                monetary_context,
+            )
+            current_open_risk = calculate_broker_open_risk_money(
+                account.open_positions,
+                monetary_context,
+            )
+        except Exception:
+            return reject("invalid_risk_state")
+
+        if not proposed_risk.is_finite() or proposed_risk < 0:
+            return reject("invalid_risk_state")
+        if not current_open_risk.is_finite() or current_open_risk < 0:
+            return reject("invalid_risk_state")
+
+        if proposed_risk > individual_limit:
+            return reject("per_trade_risk_exceeded")
+        if (current_open_risk + proposed_risk) > total_limit:
+            return reject("total_open_risk_exceeded")
+        if (daily_loss_dec + current_open_risk + proposed_risk) > daily_limit:
+            return reject("daily_loss_exceeded")
+
+    # Risk-approved explicit request: open broker position, then record order.
+    # Rollback assumptions (current open_broker_position contract):
+    # - validates inputs before mutation
+    # - mutates only account.open_positions.append(new_position),
+    #   account.next_position_id += 1, and account.quantity_mode assignment
+    # - does not mutate existing Position objects, closed_positions, or balance
+    # Therefore a shallow snapshot of account fields and list objects is sufficient
+    # to roll back a failed open/record step without deep-copying positions.
+    snapshot = {
+        "balance": account.balance,
+        "next_position_id": account.next_position_id,
+        "quantity_mode": account.quantity_mode,
+        "open_positions": list(account.open_positions),
+        "closed_positions": list(account.closed_positions),
+    }
+
+    def _rollback_account_to_snapshot() -> None:
+        account.balance = snapshot["balance"]
+        account.next_position_id = snapshot["next_position_id"]
+        account.quantity_mode = account_mode_before
+        account.open_positions = snapshot["open_positions"]
+        account.closed_positions = snapshot["closed_positions"]
+
+    try:
+        position = open_broker_position(
+            account=account,
+            action=normalized_action,
+            entry_price=execution_price,
+            volume_lots=record_volume,
+            stop_loss_price=stop_loss_price,
+            broker_spec=broker_spec,
+        )
+    except (ValueError, TypeError):
+        _rollback_account_to_snapshot()
+        return _reject_broker_order(
+            action=normalized_action,
+            price=execution_price,
+            volume_lots=record_volume,
+            stop_loss=stop_loss_price,
+            rejection_reason="position_open_failed",
+        )
+    except Exception:
+        # Unexpected error: rollback to prevent partial mutation, then propagate.
+        _rollback_account_to_snapshot()
+        raise
+
+    try:
+        order = _record_broker_order(
+            action=normalized_action,
+            price=execution_price,
+            volume_lots=record_volume,
+            stop_loss=stop_loss_price,
+            status="SIMULATED",
+            position_id=position.position_id,
+        )
+    except Exception:
+        # Unexpected record-creation/insertion error after successful open:
+        # rollback account state, then propagate. Do not leave an orphaned open
+        # position or a partial successful execution.
+        _rollback_account_to_snapshot()
+        raise
+
+    if order.get("volume_lots") != position.volume_lots:
+        # Defensive consistency guard: internal inconsistency, not an expected
+        # broker rejection. Roll back account and remove appended successful record
+        # before propagating.
+        _rollback_account_to_snapshot()
+        if simulated_broker_orders and simulated_broker_orders[-1] is order:
+            simulated_broker_orders.pop()
+        raise RuntimeError(
+            "Broker order record volume_lots does not match opened position volume_lots."
+        )
 
     return order

@@ -1,3 +1,4 @@
+import math
 from decimal import Decimal
 
 import pytest
@@ -5,10 +6,21 @@ import pytest
 from backtesting.backtest_engine import (
     calculate_exit_prices,
     check_exit_trigger,
+    manage_broker_position_exit,
     manage_position_exit,
 )
+from config.broker_spec import EURUSDm_EXNESS_STANDARD_SPEC
 from config.instrument import EURUSD_SPEC, InstrumentSpec
-from portfolio.account_manager import create_account, open_position
+from config.quantity import QuantityMode
+from portfolio.account_manager import (
+    Account,
+    Position,
+    close_broker_position,
+    create_account,
+    open_broker_position,
+    open_position,
+)
+from risk.monetary import MonetaryContext
 
 def test_calculate_buy_exit_prices():
     result = calculate_exit_prices("BUY", 1.08000, 10)
@@ -288,3 +300,582 @@ def test_calculate_exit_prices_rejects_non_positive_after_normalization():
     spec_4dp = make_eurusd_4dp_spec()
     with pytest.raises(ValueError, match="Exit prices must be greater than zero"):
         calculate_exit_prices("BUY", 0.0001, 1, spec_4dp)
+
+# --- Stage 3.2b.4.3a: broker single-position exit primitive ---
+
+BROKER_CTX = MonetaryContext(
+    mode=QuantityMode.BROKER_LOTS_MT5,
+    broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+)
+
+
+def broker_account_with_position(
+    action="BUY",
+    entry=1.08000,
+    stop=1.07900,
+    lots=Decimal("0.01"),
+    balance=1000.0,
+):
+    account = create_account(balance)
+    pos = open_broker_position(
+        account=account,
+        action=action,
+        entry_price=entry,
+        volume_lots=lots,
+        stop_loss_price=stop,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+    )
+    return account, pos
+
+
+def snapshot_account(account):
+    return {
+        "balance": account.balance,
+        "open_positions_obj": account.open_positions,
+        "open_ids": [p.position_id for p in account.open_positions],
+        "open_positions_contents": list(account.open_positions),
+        "closed_positions_obj": account.closed_positions,
+        "closed": list(account.closed_positions),
+        "quantity_mode": account.quantity_mode,
+        "next_position_id": account.next_position_id,
+    }
+
+
+def assert_account_snapshot(account, snap):
+    assert account.balance == snap["balance"]
+    assert account.open_positions is snap["open_positions_obj"]
+    assert [p.position_id for p in account.open_positions] == snap["open_ids"]
+    assert account.open_positions == snap["open_positions_contents"]
+    assert account.closed_positions is snap["closed_positions_obj"]
+    assert account.closed_positions == snap["closed"]
+    assert account.quantity_mode == snap["quantity_mode"]
+    assert account.next_position_id == snap["next_position_id"]
+
+
+def test_manage_broker_position_exit_buy_take_profit():
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.08150,
+        candle_low=1.08010,
+        ctx=BROKER_CTX,
+    )
+    assert result == {
+        "position_id": pos.position_id,
+        "exit_price": 1.08100,
+        "reason": "TAKE_PROFIT",
+        "pnl_money": Decimal("1.00"),
+    }
+    assert isinstance(result["pnl_money"], Decimal)
+    assert "pnl" not in result
+    assert account.balance == pytest.approx(1001.0)
+    assert account.open_positions == []
+    assert len(account.closed_positions) == 1
+    rec = account.closed_positions[0]
+    assert rec["quantity_mode"] == "BROKER_LOTS_MT5"
+    assert rec["volume_lots"] == Decimal("0.01")
+    assert rec["pnl_money"] == Decimal("1.00")
+    assert "quantity" not in rec
+    assert "pnl" not in rec
+
+
+def test_manage_broker_position_exit_buy_stop_loss():
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.08050,
+        candle_low=1.07850,
+        ctx=BROKER_CTX,
+    )
+    assert result["reason"] == "STOP_LOSS"
+    assert result["exit_price"] == 1.07900
+    assert result["pnl_money"] == Decimal("-1.00")
+
+
+def test_manage_broker_position_exit_sell_take_profit_and_stop_loss():
+    account, pos = broker_account_with_position(action="SELL", entry=1.08000, stop=1.08100)
+    tp = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.07900,
+        candle_high=1.07990,
+        candle_low=1.07850,
+        ctx=BROKER_CTX,
+    )
+    assert tp["reason"] == "TAKE_PROFIT"
+    assert tp["pnl_money"] == Decimal("1.00")
+
+    account2, pos2 = broker_account_with_position(action="SELL", entry=1.08000, stop=1.08100)
+    sl = manage_broker_position_exit(
+        account=account2,
+        position_id=pos2.position_id,
+        take_profit=1.07900,
+        candle_high=1.08150,
+        candle_low=1.07950,
+        ctx=BROKER_CTX,
+    )
+    assert sl["reason"] == "STOP_LOSS"
+    assert sl["exit_price"] == 1.08100
+    assert sl["pnl_money"] == Decimal("-1.00")
+
+
+def test_manage_broker_position_exit_both_touched_prefers_stop_loss():
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.08150,
+        candle_low=1.07850,
+        ctx=BROKER_CTX,
+    )
+    assert result["reason"] == "STOP_LOSS"
+    assert result["exit_price"] == 1.07900
+
+
+def test_manage_broker_position_exit_gap_through_stop_uses_configured_level():
+    # Gap down through BUY SL: open/low below SL, no tick-level fill model.
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.07880,
+        candle_low=1.07800,
+        ctx=BROKER_CTX,
+    )
+    assert result["reason"] == "STOP_LOSS"
+    assert result["exit_price"] == 1.07900
+    assert result["pnl_money"] == Decimal("-1.00")
+
+
+def test_manage_broker_position_exit_no_exit_returns_none_without_mutation():
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    snap = snapshot_account(account)
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.08080,
+        candle_low=1.07920,
+        ctx=BROKER_CTX,
+    )
+    assert result is None
+    assert_account_snapshot(account, snap)
+
+
+def test_manage_broker_position_exit_sl_only_and_tp_only_supported():
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    sl = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=None,
+        candle_high=1.08050,
+        candle_low=1.07850,
+        ctx=BROKER_CTX,
+    )
+    assert sl["reason"] == "STOP_LOSS"
+
+    account2 = create_account(1000.0)
+    pos2 = open_broker_position(
+        account=account2,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.01"),
+        stop_loss_price=None,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+    )
+    tp = manage_broker_position_exit(
+        account=account2,
+        position_id=pos2.position_id,
+        take_profit=1.08100,
+        candle_high=1.08150,
+        candle_low=1.08010,
+        ctx=BROKER_CTX,
+    )
+    assert tp["reason"] == "TAKE_PROFIT"
+    assert tp["pnl_money"] == Decimal("1.00")
+
+
+def test_manage_broker_position_exit_rejects_both_levels_missing():
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=None)
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="At least one of take_profit or stop_loss"):
+        manage_broker_position_exit(
+            account=account,
+            position_id=pos.position_id,
+            take_profit=None,
+            candle_high=1.08150,
+            candle_low=1.08010,
+            ctx=BROKER_CTX,
+        )
+    assert_account_snapshot(account, snap)
+
+
+def test_manage_broker_position_exit_uses_stored_stop_loss_only():
+    # Stored SL is 1.07900; even with a candle that would hit a different
+    # hypothetical SL, only stored SL/TP are evaluated.
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.08050,
+        candle_low=1.07920,
+        ctx=BROKER_CTX,
+    )
+    assert result is None
+    assert len(account.open_positions) == 1
+
+
+def test_manage_broker_position_exit_multiple_open_positions_closes_only_target():
+    account = create_account(1000.0)
+    p1 = open_broker_position(account, "BUY", 1.08000, Decimal("0.01"), 1.07900, EURUSDm_EXNESS_STANDARD_SPEC)
+    p2 = open_broker_position(account, "SELL", 1.08100, Decimal("0.02"), 1.08200, EURUSDm_EXNESS_STANDARD_SPEC)
+    p3 = open_broker_position(account, "BUY", 1.08200, Decimal("0.03"), 1.08100, EURUSDm_EXNESS_STANDARD_SPEC)
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=p2.position_id,
+        take_profit=1.08000,
+        candle_high=1.08150,
+        candle_low=1.07950,
+        ctx=BROKER_CTX,
+    )
+    assert result["position_id"] == p2.position_id
+    assert result["pnl_money"] == Decimal("2.00")
+    assert [p.position_id for p in account.open_positions] == [p1.position_id, p3.position_id]
+    assert account.open_positions[0] is p1
+    assert account.open_positions[1] is p3
+
+
+def test_manage_broker_position_exit_rejects_legacy_or_mixed_account_before_trigger():
+    account = create_account(1000.0)
+    open_position(account, "BUY", 1.08000, 1000, 1.07900)
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="BROKER_LOTS_MT5 account"):
+        manage_broker_position_exit(
+            account=account,
+            position_id=1,
+            take_profit=1.08100,
+            candle_high=1.08150,
+            candle_low=1.08010,
+            ctx=BROKER_CTX,
+        )
+    assert_account_snapshot(account, snap)
+
+    mixed = Account(
+        balance=1000.0,
+        open_positions=[
+            Position(position_id=1, action="BUY", entry_price=1.08000, quantity=1000.0, stop_loss_price=1.07900, quantity_mode=QuantityMode.LEGACY_BASE_UNITS),
+            Position(position_id=2, action="BUY", entry_price=1.08100, quantity=0.01, stop_loss_price=1.08000, quantity_mode=QuantityMode.BROKER_LOTS_MT5, volume_lots=Decimal("0.01")),
+        ],
+        closed_positions=[],
+        next_position_id=3,
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+    )
+    mixed_snap = {
+        "balance": mixed.balance,
+        "open_ids": [p.position_id for p in mixed.open_positions],
+        "closed": list(mixed.closed_positions),
+        "quantity_mode": mixed.quantity_mode,
+        "next_position_id": mixed.next_position_id,
+    }
+    with pytest.raises(ValueError, match="mixed position quantity modes|BROKER_LOTS_MT5"):
+        manage_broker_position_exit(
+            account=mixed,
+            position_id=2,
+            take_profit=1.08200,
+            candle_high=1.08250,
+            candle_low=1.08110,
+            ctx=BROKER_CTX,
+        )
+    assert mixed.balance == mixed_snap["balance"]
+    assert [p.position_id for p in mixed.open_positions] == mixed_snap["open_ids"]
+    assert mixed.quantity_mode == mixed_snap["quantity_mode"]
+
+
+def test_manage_broker_position_exit_rejects_corrupted_broker_position_before_trigger(monkeypatch):
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    # Bypass invariant to simulate corruption.
+    object.__setattr__(pos, "volume_lots", Decimal("0.02"))
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="quantity mirror does not match volume_lots|invalid broker|malformed"):
+        manage_broker_position_exit(
+            account=account,
+            position_id=pos.position_id,
+            take_profit=1.08100,
+            candle_high=1.08150,
+            candle_low=1.08010,
+            ctx=BROKER_CTX,
+        )
+    # Account state should not be mutated by exit manager; corrupted position remains as-is.
+    assert account.balance == snap["balance"]
+    assert [p.position_id for p in account.open_positions] == snap["open_ids"]
+    assert account.quantity_mode == snap["quantity_mode"]
+
+
+def test_manage_broker_position_exit_rollback_on_close_failure(monkeypatch):
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    snap = snapshot_account(account)
+
+    original_close = close_broker_position
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr("backtesting.backtest_engine.close_broker_position", boom)
+    with pytest.raises(RuntimeError, match="close failed"):
+        manage_broker_position_exit(
+            account=account,
+            position_id=pos.position_id,
+            take_profit=1.08100,
+            candle_high=1.08150,
+            candle_low=1.08010,
+            ctx=BROKER_CTX,
+        )
+
+    # Manager did not mutate; close_broker_position is mocked so we only assert
+    # manager-level non-mutation here. Real close rollback is covered in account tests.
+    assert_account_snapshot(account, snap)
+    assert original_close is not None
+
+
+def test_manage_broker_position_exit_rejects_invalid_context_or_missing_position():
+    account, pos = broker_account_with_position()
+    with pytest.raises(ValueError):
+        manage_broker_position_exit(
+            account=account,
+            position_id=pos.position_id,
+            take_profit=1.08100,
+            candle_high=1.08150,
+            candle_low=1.08010,
+            ctx=MonetaryContext(mode=QuantityMode.LEGACY_BASE_UNITS),
+        )
+
+    with pytest.raises(ValueError, match="Position not found"):
+        manage_broker_position_exit(
+            account=account,
+            position_id=999,
+            take_profit=1.08100,
+            candle_high=1.08150,
+            candle_low=1.08010,
+            ctx=BROKER_CTX,
+        )
+
+
+def test_manage_broker_position_exit_rejects_unset_mode_with_valid_broker_position_no_mutation():
+    pos = Position(
+        position_id=1,
+        action="BUY",
+        entry_price=1.08000,
+        quantity=0.01,
+        stop_loss_price=1.07900,
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+        volume_lots=Decimal("0.01"),
+    )
+    account = Account(
+        balance=1000.0,
+        open_positions=[pos],
+        closed_positions=[],
+        next_position_id=2,
+        quantity_mode=None,
+    )
+    open_positions_obj = account.open_positions
+    closed_positions_obj = account.closed_positions
+    snap = {
+        "balance": account.balance,
+        "open_positions_obj": open_positions_obj,
+        "open_ids": [p.position_id for p in account.open_positions],
+        "closed_positions_obj": closed_positions_obj,
+        "closed_contents": list(account.closed_positions),
+        "quantity_mode": account.quantity_mode,
+        "next_position_id": account.next_position_id,
+    }
+
+    # Would trigger TP.
+    with pytest.raises(ValueError, match="BROKER_LOTS_MT5 account"):
+        manage_broker_position_exit(
+            account=account,
+            position_id=1,
+            take_profit=1.08100,
+            candle_high=1.08150,
+            candle_low=1.08010,
+            ctx=BROKER_CTX,
+        )
+    assert account.balance == snap["balance"]
+    assert account.open_positions is snap["open_positions_obj"]
+    assert [p.position_id for p in account.open_positions] == snap["open_ids"]
+    assert account.open_positions[0] is pos
+    assert account.closed_positions is snap["closed_positions_obj"]
+    assert account.closed_positions == snap["closed_contents"]
+    assert account.quantity_mode is None
+    assert account.next_position_id == snap["next_position_id"]
+
+    # Would be no-exit.
+    with pytest.raises(ValueError, match="BROKER_LOTS_MT5 account"):
+        manage_broker_position_exit(
+            account=account,
+            position_id=1,
+            take_profit=1.08100,
+            candle_high=1.08080,
+            candle_low=1.07920,
+            ctx=BROKER_CTX,
+        )
+    assert account.balance == snap["balance"]
+    assert account.open_positions is snap["open_positions_obj"]
+    assert [p.position_id for p in account.open_positions] == snap["open_ids"]
+    assert account.open_positions[0] is pos
+    assert account.closed_positions is snap["closed_positions_obj"]
+    assert account.closed_positions == snap["closed_contents"]
+    assert account.quantity_mode is None
+    assert account.next_position_id == snap["next_position_id"]
+
+
+def test_manage_broker_position_exit_exact_boundaries_buy_and_sell():
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    tp = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.08100,
+        candle_low=1.08010,
+        ctx=BROKER_CTX,
+    )
+    assert tp["reason"] == "TAKE_PROFIT"
+    assert tp["exit_price"] == 1.08100
+
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    sl = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.08050,
+        candle_low=1.07900,
+        ctx=BROKER_CTX,
+    )
+    assert sl["reason"] == "STOP_LOSS"
+    assert sl["exit_price"] == 1.07900
+
+    account, pos = broker_account_with_position(action="SELL", entry=1.08000, stop=1.08100)
+    tp = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.07900,
+        candle_high=1.07990,
+        candle_low=1.07900,
+        ctx=BROKER_CTX,
+    )
+    assert tp["reason"] == "TAKE_PROFIT"
+    assert tp["exit_price"] == 1.07900
+
+    account, pos = broker_account_with_position(action="SELL", entry=1.08000, stop=1.08100)
+    sl = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.07900,
+        candle_high=1.08100,
+        candle_low=1.07950,
+        ctx=BROKER_CTX,
+    )
+    assert sl["reason"] == "STOP_LOSS"
+    assert sl["exit_price"] == 1.08100
+
+
+def test_manage_broker_position_exit_sell_gap_through_stop_uses_configured_level():
+    account, pos = broker_account_with_position(action="SELL", entry=1.08000, stop=1.08100)
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.07900,
+        candle_high=1.08200,
+        candle_low=1.08120,
+        ctx=BROKER_CTX,
+    )
+    assert result["reason"] == "STOP_LOSS"
+    assert result["exit_price"] == 1.08100
+    assert result["pnl_money"] == Decimal("-1.00")
+
+
+def test_check_exit_trigger_legacy_invalid_price_message_preserved():
+    with pytest.raises(ValueError, match="Prices must be greater than zero"):
+        check_exit_trigger("BUY", 1.08100, 0.0, 1.08150, 1.08010)
+
+
+# --- Stage 3.2b.4.3b: targeted broker exit validation hardening ---
+
+
+@pytest.mark.parametrize(
+    "invalid_take_profit",
+    [0, -1.0, True, float("nan"), float("inf"), float("-inf"), "1.08100"],
+)
+def test_manage_broker_position_exit_rejects_invalid_take_profit_without_mutation(invalid_take_profit):
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError):
+        manage_broker_position_exit(
+            account=account,
+            position_id=pos.position_id,
+            take_profit=invalid_take_profit,
+            candle_high=1.08150,
+            candle_low=1.08010,
+            ctx=BROKER_CTX,
+        )
+    assert_account_snapshot(account, snap)
+
+
+@pytest.mark.parametrize(
+    "candle_high,candle_low",
+    [
+        (0, 1.08010),
+        (-1.0, 1.08010),
+        (True, 1.08010),
+        (float("nan"), 1.08010),
+        (float("inf"), 1.08010),
+        ("1.08150", 1.08010),
+        (1.08150, 0),
+        (1.08150, -1.0),
+        (1.08150, False),
+        (1.08150, float("nan")),
+        (1.08150, float("-inf")),
+        (1.08150, "1.08010"),
+        (1.08000, 1.08010),  # candle_high < candle_low
+    ],
+)
+def test_manage_broker_position_exit_rejects_invalid_candles_without_mutation(candle_high, candle_low):
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError):
+        manage_broker_position_exit(
+            account=account,
+            position_id=pos.position_id,
+            take_profit=1.08100,
+            candle_high=candle_high,
+            candle_low=candle_low,
+            ctx=BROKER_CTX,
+        )
+    assert_account_snapshot(account, snap)
+
+
+@pytest.mark.parametrize("bad_stop_loss", [0.0, float("nan"), "bad"])
+def test_manage_broker_position_exit_rejects_corrupted_stored_stop_loss_without_mutation(bad_stop_loss):
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    object.__setattr__(pos, "stop_loss_price", bad_stop_loss)
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError):
+        manage_broker_position_exit(
+            account=account,
+            position_id=pos.position_id,
+            take_profit=1.08100,
+            candle_high=1.08150,  # TP-only trigger candle
+            candle_low=1.08010,
+            ctx=BROKER_CTX,
+        )
+    assert_account_snapshot(account, snap)
+    if isinstance(bad_stop_loss, float) and math.isnan(bad_stop_loss):
+        assert math.isnan(pos.stop_loss_price)
+    else:
+        assert pos.stop_loss_price == bad_stop_loss

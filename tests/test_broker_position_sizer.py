@@ -386,3 +386,53 @@ def test_broker_sizing_rejects_mixed_modes_regardless_of_order():
         calculate_position_size_lots(1.101, 1.100, 10000.0, [legacy, broker], 0.0, 10000.0, broker_spec=spec)
     with pytest.raises(ValueError, match="BROKER_LOTS_MT5"):
         calculate_position_size_lots(1.101, 1.100, 10000.0, [broker, legacy], 0.0, 10000.0, broker_spec=spec)
+
+
+def test_public_broker_open_risk_helper_valid_positions():
+    spec = make_spec()
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
+    positions = [
+        make_broker_position(position_id=1, entry_price=1.10000, stop_loss_price=1.09900, volume_lots=Decimal("0.01")),
+        make_broker_position(position_id=2, entry_price=1.10100, stop_loss_price=1.10000, volume_lots=Decimal("0.02")),
+    ]
+    from risk.position_sizer import calculate_broker_open_risk_money
+
+    risk = calculate_broker_open_risk_money(positions, ctx)
+    # 0.01*0.001*100000 + 0.02*0.001*100000 = 1 + 2
+    assert risk == Decimal("3.00")
+
+
+def test_public_broker_open_risk_helper_rejects_missing_stop_loss():
+    spec = make_spec()
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
+    pos = make_broker_position(stop_loss_price=None)
+    from risk.position_sizer import calculate_broker_open_risk_money
+
+    with pytest.raises(ValueError, match="no recorded stop-loss"):
+        calculate_broker_open_risk_money([pos], ctx)
+
+
+def test_public_broker_open_risk_helper_rejects_legacy_mixed_corrupted():
+    from risk.position_sizer import calculate_broker_open_risk_money
+
+    spec = make_spec()
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
+    legacy = make_legacy_position()
+    broker = make_broker_position()
+
+    with pytest.raises(ValueError, match="BROKER_LOTS_MT5"):
+        calculate_broker_open_risk_money([legacy], ctx)
+    with pytest.raises(ValueError, match="BROKER_LOTS_MT5"):
+        calculate_broker_open_risk_money([broker, legacy], ctx)
+
+    corrupted = make_broker_position()
+    object.__setattr__(corrupted, "volume_lots", Decimal("-1"))
+    with pytest.raises(ValueError):
+        calculate_broker_open_risk_money([corrupted], ctx)
+
+
+def test_public_broker_open_risk_helper_requires_broker_context():
+    from risk.position_sizer import calculate_broker_open_risk_money
+
+    with pytest.raises(ValueError, match="BROKER_LOTS_MT5"):
+        calculate_broker_open_risk_money([], MonetaryContext(mode=QuantityMode.LEGACY_BASE_UNITS))

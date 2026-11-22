@@ -2,16 +2,21 @@ from decimal import Decimal
 
 import pytest
 
+from config.broker_spec import EURUSDm_EXNESS_STANDARD_SPEC
 from config.quantity import QuantityMode
 from portfolio.account_manager import (
     Position,
+    calculate_broker_position_pnl_money,
     calculate_equity,
     calculate_position_pnl,
     calculate_unrealized_pnl,
+    close_broker_position,
     close_position,
     create_account,
+    open_broker_position,
     open_position,
 )
+from risk.monetary import MonetaryContext
 
 
 def test_create_account():
@@ -817,6 +822,247 @@ def test_account_boundaries_reject_corrupted_legacy_quantity():
         calculate_equity(account, 1.08010)
 
 
+# --- Stage 3.2b.4.1: broker monetary P&L and close primitives ---
+
+BROKER_CTX = MonetaryContext(
+    mode=QuantityMode.BROKER_LOTS_MT5,
+    broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+)
+
+
+def broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900, lots=Decimal("0.01"), balance=1000.0):
+    account = create_account(balance)
+    pos = open_broker_position(
+        account=account,
+        action=action,
+        entry_price=entry,
+        volume_lots=lots,
+        stop_loss_price=stop,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+    )
+    return account, pos
+
+
+def test_calculate_broker_position_pnl_money_buy_profit_and_loss():
+    _account, pos = broker_account_with_position(action="BUY", entry=1.08000, lots=Decimal("0.01"))
+    profit = calculate_broker_position_pnl_money(pos, 1.08100, BROKER_CTX)
+    loss = calculate_broker_position_pnl_money(pos, 1.07900, BROKER_CTX)
+    assert profit == Decimal("1.00")
+    assert loss == Decimal("-1.00")
+    assert isinstance(profit, Decimal)
+
+
+def test_calculate_broker_position_pnl_money_sell_profit_and_loss():
+    _account, pos = broker_account_with_position(action="SELL", entry=1.08000, stop=1.08100, lots=Decimal("0.01"))
+    profit = calculate_broker_position_pnl_money(pos, 1.07900, BROKER_CTX)
+    loss = calculate_broker_position_pnl_money(pos, 1.08100, BROKER_CTX)
+    assert profit == Decimal("1.00")
+    assert loss == Decimal("-1.00")
+
+
+def test_calculate_broker_position_pnl_money_uses_canonical_volume_lots():
+    _account, pos = broker_account_with_position(action="BUY", entry=1.08000, lots=Decimal("0.02"))
+    # Corrupt mirror quantity only; canonical volume_lots must still drive result.
+    object.__setattr__(pos, "quantity", 999999.0)
+    with pytest.raises(ValueError, match="quantity mirror does not match volume_lots"):
+        calculate_broker_position_pnl_money(pos, 1.08100, BROKER_CTX)
+
+    # Valid canonical case
+    _account2, pos2 = broker_account_with_position(action="BUY", entry=1.08000, lots=Decimal("0.02"))
+    pnl = calculate_broker_position_pnl_money(pos2, 1.08100, BROKER_CTX)
+    assert pnl == Decimal("2.00")
+
+
+def test_calculate_broker_position_pnl_money_rejects_legacy_position():
+    pos = Position(position_id=1, action="BUY", entry_price=1.08000, quantity=1000, stop_loss_price=1.07900)
+    with pytest.raises(ValueError, match="BROKER_LOTS_MT5 position"):
+        calculate_broker_position_pnl_money(pos, 1.08100, BROKER_CTX)
+
+
+def test_calculate_broker_position_pnl_money_rejects_invalid_context_and_price():
+    _account, pos = broker_account_with_position()
+    with pytest.raises(ValueError):
+        calculate_broker_position_pnl_money(pos, 1.08100, MonetaryContext(mode=QuantityMode.LEGACY_BASE_UNITS))
+    with pytest.raises(ValueError):
+        calculate_broker_position_pnl_money(pos, 0.0, BROKER_CTX)
+    with pytest.raises(ValueError):
+        calculate_broker_position_pnl_money(pos, float("nan"), BROKER_CTX)
+
+
+def test_close_broker_position_updates_balance_and_records():
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, lots=Decimal("0.01"), balance=1000.0)
+    pnl = close_broker_position(account, pos.position_id, 1.08100, BROKER_CTX)
+    assert pnl == Decimal("1.00")
+    assert isinstance(pnl, Decimal)
+    assert account.balance == pytest.approx(1001.0)
+    assert account.open_positions == []
+    assert len(account.closed_positions) == 1
+    rec = account.closed_positions[0]
+    assert rec["position_id"] == pos.position_id
+    assert rec["action"] == "BUY"
+    assert rec["entry_price"] == 1.08000
+    assert rec["exit_price"] == pytest.approx(1.08100)
+    assert rec["quantity_mode"] == "BROKER_LOTS_MT5"
+    assert rec["volume_lots"] == Decimal("0.01")
+    assert isinstance(rec["volume_lots"], Decimal)
+    assert rec["pnl_money"] == Decimal("1.00")
+    assert isinstance(rec["pnl_money"], Decimal)
+    assert "quantity" not in rec
+    assert "pnl" not in rec
+    assert account.quantity_mode is QuantityMode.BROKER_LOTS_MT5
+
+
+def test_close_broker_position_preserves_sticky_mode_after_last_close():
+    account, pos = broker_account_with_position(action="SELL", entry=1.08000, stop=1.08100, lots=Decimal("0.01"), balance=1000.0)
+    close_broker_position(account, pos.position_id, 1.07900, BROKER_CTX)
+    assert account.open_positions == []
+    assert account.quantity_mode is QuantityMode.BROKER_LOTS_MT5
+    assert validate_account_quantity_mode(account) is QuantityMode.BROKER_LOTS_MT5
+
+
+def test_close_broker_position_rejects_invalid_account_or_mode():
+    account, pos = broker_account_with_position()
+    with pytest.raises(ValueError, match="Account must be an Account"):
+        close_broker_position(object(), pos.position_id, 1.08100, BROKER_CTX)
+    with pytest.raises(ValueError, match="BROKER_LOTS_MT5 MonetaryContext is required"):
+        close_broker_position(account, pos.position_id, 1.08100, MonetaryContext(mode=QuantityMode.LEGACY_BASE_UNITS))
+
+
+def test_close_broker_position_rejects_legacy_account_without_mutation():
+    account = create_account(1000.0)
+    open_position(account, "BUY", 1.08000, 1000, 1.07900)
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="established BROKER_LOTS_MT5 account"):
+        close_broker_position(account, 1, 1.08100, BROKER_CTX)
+    assert_account_unchanged(account, snap)
+
+
+def test_close_broker_position_rejects_unknown_position_without_mutation():
+    account, _pos = broker_account_with_position()
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="Position not found"):
+        close_broker_position(account, 999, 1.08100, BROKER_CTX)
+    assert_account_unchanged(account, snap)
+
+
+def test_close_broker_position_rollback_on_closed_record_append_failure(monkeypatch):
+    account, pos = broker_account_with_position(balance=1000.0)
+
+    original_open_positions = list(account.open_positions)
+    original_open_positions_ids = [p.position_id for p in account.open_positions]
+    original_closed_positions_list = account.closed_positions
+    original_closed_contents = list(account.closed_positions)
+    snap = {
+        "balance": account.balance,
+        "open_positions": list(account.open_positions),
+        "open_positions_ids": [p.position_id for p in account.open_positions],
+        "closed_positions_list": account.closed_positions,
+        "closed_positions_contents": list(account.closed_positions),
+        "quantity_mode": account.quantity_mode,
+        "next_position_id": account.next_position_id,
+    }
+
+    class FailingClosedPositions(list):
+        def append(self, item):
+            raise RuntimeError("append failed")
+
+    account.closed_positions = FailingClosedPositions(account.closed_positions)
+
+    with pytest.raises(RuntimeError, match="append failed"):
+        close_broker_position(account, pos.position_id, 1.08100, BROKER_CTX)
+
+    assert account.balance == snap["balance"]
+    assert [p.position_id for p in account.open_positions] == snap["open_positions_ids"]
+    assert account.open_positions == original_open_positions
+    assert account.open_positions is not original_open_positions  # restored from snapshot list copy
+    assert account.closed_positions == snap["closed_positions_contents"]
+    assert account.closed_positions == original_closed_contents
+    assert isinstance(account.closed_positions, list)
+    assert account.quantity_mode == snap["quantity_mode"]
+    assert account.next_position_id == snap["next_position_id"]
+    assert len(account.closed_positions) == 0
+
+
+def test_close_broker_position_multiple_open_positions_closes_only_requested():
+    account = create_account(1000.0)
+    p1 = open_broker_position(account, "BUY", 1.08000, Decimal("0.01"), 1.07900, EURUSDm_EXNESS_STANDARD_SPEC)
+    p2 = open_broker_position(account, "SELL", 1.08100, Decimal("0.02"), 1.08200, EURUSDm_EXNESS_STANDARD_SPEC)
+    p3 = open_broker_position(account, "BUY", 1.08200, Decimal("0.03"), 1.08100, EURUSDm_EXNESS_STANDARD_SPEC)
+    assert [p.position_id for p in account.open_positions] == [p1.position_id, p2.position_id, p3.position_id]
+
+    balance_before = account.balance
+    pnl = close_broker_position(account, p2.position_id, 1.08000, BROKER_CTX)
+    expected_pnl = Decimal("2.00")  # SELL 0.02 lots * 0.0010 * 100000
+
+    assert pnl == expected_pnl
+    assert account.balance == pytest.approx(balance_before + float(expected_pnl))
+    assert [p.position_id for p in account.open_positions] == [p1.position_id, p3.position_id]
+    assert account.open_positions[0] is p1
+    assert account.open_positions[1] is p3
+    assert p1.volume_lots == Decimal("0.01")
+    assert p3.volume_lots == Decimal("0.03")
+    assert len(account.closed_positions) == 1
+    rec = account.closed_positions[0]
+    assert rec["position_id"] == p2.position_id
+    assert rec["volume_lots"] == Decimal("0.02")
+    assert rec["pnl_money"] == expected_pnl
+    assert rec["quantity_mode"] == "BROKER_LOTS_MT5"
+    assert account.quantity_mode is QuantityMode.BROKER_LOTS_MT5
+
+
+def test_broker_pnl_and_close_without_stop_loss():
+    account = create_account(1000.0)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.01"),
+        stop_loss_price=None,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+    )
+    assert pos.stop_loss_price is None
+
+    pnl_money = calculate_broker_position_pnl_money(pos, 1.08100, BROKER_CTX)
+    assert pnl_money == Decimal("1.00")
+
+    closed_pnl = close_broker_position(account, pos.position_id, 1.08100, BROKER_CTX)
+    assert closed_pnl == Decimal("1.00")
+    assert account.balance == pytest.approx(1001.0)
+    assert account.open_positions == []
+    assert len(account.closed_positions) == 1
+    rec = account.closed_positions[0]
+    assert rec["position_id"] == pos.position_id
+    assert rec["pnl_money"] == Decimal("1.00")
+    assert rec["volume_lots"] == Decimal("0.01")
+    assert rec["quantity_mode"] == "BROKER_LOTS_MT5"
+    assert account.quantity_mode is QuantityMode.BROKER_LOTS_MT5
+
+
+def test_close_broker_position_rejects_mixed_mode_account_without_mutation():
+    account = Account(
+        balance=1000.0,
+        open_positions=[make_legacy_position(position_id=1), make_broker_position(position_id=2)],
+        closed_positions=[],
+        next_position_id=3,
+        quantity_mode=QuantityMode.LEGACY_BASE_UNITS,
+    )
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="mixed position quantity modes|BROKER_LOTS_MT5"):
+        close_broker_position(account, 2, 1.08100, BROKER_CTX)
+    assert_account_unchanged(account, snap)
+
+
+def test_legacy_close_position_schema_unchanged():
+    account = create_account(10.00)
+    position = open_position(account, "BUY", 1.08000, 1000)
+    pnl = close_position(account, position.position_id, 1.08010)
+    assert pnl == pytest.approx(0.10)
+    rec = account.closed_positions[0]
+    assert set(rec.keys()) == {"position_id", "action", "entry_price", "exit_price", "quantity", "pnl"}
+    assert rec["quantity"] == 1000
+    assert rec["pnl"] == pytest.approx(0.10)
+
+
 @pytest.mark.parametrize(
     "bad_lots",
     [None, Decimal("0"), Decimal("-0.01"), Decimal("NaN"), Decimal("Infinity"), 0.01, True],
@@ -1005,3 +1251,191 @@ def test_existing_legacy_open_position_regression_unchanged():
     assert pos.volume_lots is None
     assert pos.quantity == 1000.0
     assert account.quantity_mode is QuantityMode.LEGACY_BASE_UNITS
+
+
+# --- Stage 3.2b.4.2: broker unrealized P&L and equity ---
+
+from portfolio.account_manager import (
+    calculate_broker_equity_money,
+    calculate_broker_position_unrealized_pnl_money,
+    calculate_broker_unrealized_pnl_money,
+)
+
+
+def test_broker_position_unrealized_pnl_buy_sell_zero_and_no_stop_loss_required():
+    _account, buy = broker_account_with_position(action="BUY", entry=1.08000, stop=None, lots=Decimal("0.01"))
+    _account2, sell = broker_account_with_position(action="SELL", entry=1.08000, stop=None, lots=Decimal("0.01"))
+    assert buy.stop_loss_price is None
+    assert sell.stop_loss_price is None
+
+    assert calculate_broker_position_unrealized_pnl_money(buy, 1.08100, BROKER_CTX) == Decimal("1.00")
+    assert calculate_broker_position_unrealized_pnl_money(buy, 1.07900, BROKER_CTX) == Decimal("-1.00")
+    assert calculate_broker_position_unrealized_pnl_money(buy, 1.08000, BROKER_CTX) == Decimal("0")
+
+    assert calculate_broker_position_unrealized_pnl_money(sell, 1.07900, BROKER_CTX) == Decimal("1.00")
+    assert calculate_broker_position_unrealized_pnl_money(sell, 1.08100, BROKER_CTX) == Decimal("-1.00")
+    assert calculate_broker_position_unrealized_pnl_money(sell, 1.08000, BROKER_CTX) == Decimal("0")
+
+
+def test_broker_position_unrealized_pnl_uses_canonical_volume_lots():
+    _account, pos = broker_account_with_position(action="BUY", entry=1.08000, lots=Decimal("0.02"))
+    assert calculate_broker_position_unrealized_pnl_money(pos, 1.08100, BROKER_CTX) == Decimal("2.00")
+    object.__setattr__(pos, "quantity", 999999.0)
+    with pytest.raises(ValueError, match="quantity mirror does not match volume_lots"):
+        calculate_broker_position_unrealized_pnl_money(pos, 1.08100, BROKER_CTX)
+
+
+@pytest.mark.parametrize("bad_price", [0, -1.0, float("nan"), float("inf"), float("-inf"), True, False, "1.08", None])
+def test_broker_position_unrealized_pnl_rejects_invalid_prices(bad_price):
+    _account, pos = broker_account_with_position()
+    with pytest.raises(ValueError):
+        calculate_broker_position_unrealized_pnl_money(pos, bad_price, BROKER_CTX)
+
+
+def test_broker_position_unrealized_pnl_rejects_legacy_and_invalid_context():
+    legacy = Position(position_id=1, action="BUY", entry_price=1.08000, quantity=1000, stop_loss_price=1.07900)
+    with pytest.raises(ValueError):
+        calculate_broker_position_unrealized_pnl_money(legacy, 1.08100, BROKER_CTX)
+    _account, pos = broker_account_with_position()
+    with pytest.raises(ValueError):
+        calculate_broker_position_unrealized_pnl_money(pos, 1.08100, MonetaryContext(mode=QuantityMode.LEGACY_BASE_UNITS))
+    with pytest.raises(ValueError):
+        calculate_broker_position_unrealized_pnl_money(pos, 1.08100, MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=None))
+
+
+def test_broker_unrealized_pnl_money_single_and_multiple_positions():
+    account, p1 = broker_account_with_position(action="BUY", entry=1.08000, lots=Decimal("0.01"), balance=1000.0)
+    p2 = open_broker_position(account, "SELL", 1.08100, Decimal("0.02"), 1.08200, EURUSDm_EXNESS_STANDARD_SPEC)
+    snap = snapshot_account(account)
+
+    total = calculate_broker_unrealized_pnl_money(account, 1.08050, BROKER_CTX)
+    expected = (
+        calculate_broker_position_unrealized_pnl_money(p1, 1.08050, BROKER_CTX)
+        + calculate_broker_position_unrealized_pnl_money(p2, 1.08050, BROKER_CTX)
+    )
+    assert total == expected
+    assert total == Decimal("1.5")
+    assert isinstance(total, Decimal)
+    assert_account_unchanged(account, snap)
+
+
+def test_broker_unrealized_pnl_money_empty_established_broker_account_returns_zero():
+    account = create_account(1000.0)
+    account.quantity_mode = QuantityMode.BROKER_LOTS_MT5
+    snap = snapshot_account(account)
+    total = calculate_broker_unrealized_pnl_money(account, 1.08000, BROKER_CTX)
+    assert total == Decimal("0")
+    assert isinstance(total, Decimal)
+    assert_account_unchanged(account, snap)
+
+
+def test_broker_unrealized_pnl_ignores_closed_positions():
+    account, p1 = broker_account_with_position(action="BUY", entry=1.08000, lots=Decimal("0.01"), balance=1000.0)
+    close_broker_position(account, p1.position_id, 1.08100, BROKER_CTX)
+    assert account.open_positions == []
+    assert len(account.closed_positions) == 1
+    snap = snapshot_account(account)
+    total = calculate_broker_unrealized_pnl_money(account, 1.09000, BROKER_CTX)
+    assert total == Decimal("0")
+    assert_account_unchanged(account, snap)
+
+
+def test_broker_unrealized_pnl_rejects_unset_legacy_mixed_corrupted_without_mutation():
+    # unset
+    account = create_account(1000.0)
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="BROKER_LOTS_MT5"):
+        calculate_broker_unrealized_pnl_money(account, 1.08000, BROKER_CTX)
+    assert_account_unchanged(account, snap)
+
+    # unset but contains valid broker position: must reject without establishing mode
+    account = Account(
+        balance=1000.0,
+        open_positions=[make_broker_position(position_id=1)],
+        closed_positions=[],
+        next_position_id=2,
+        quantity_mode=None,
+    )
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="BROKER_LOTS_MT5"):
+        calculate_broker_unrealized_pnl_money(account, 1.08000, BROKER_CTX)
+    assert account.quantity_mode is None
+    assert account.balance == snap["balance"]
+    assert account.open_positions == snap["open_positions"]
+    assert account.closed_positions == snap["closed_positions"]
+    assert account.next_position_id == snap["next_position_id"]
+
+    # legacy
+    account = create_account(1000.0)
+    open_position(account, "BUY", 1.08000, 1000, 1.07900)
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="BROKER_LOTS_MT5"):
+        calculate_broker_unrealized_pnl_money(account, 1.08000, BROKER_CTX)
+    assert_account_unchanged(account, snap)
+
+    # mixed
+    account = Account(
+        balance=1000.0,
+        open_positions=[make_legacy_position(position_id=1), make_broker_position(position_id=2)],
+        closed_positions=[],
+        next_position_id=3,
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+    )
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="mixed|BROKER_LOTS_MT5|corrupted|invalid"):
+        calculate_broker_unrealized_pnl_money(account, 1.08000, BROKER_CTX)
+    assert account.quantity_mode == QuantityMode.BROKER_LOTS_MT5
+    assert [p.position_id for p in account.open_positions] == [1, 2]
+
+    # corrupted broker position
+    account, pos = broker_account_with_position()
+    object.__setattr__(pos, "volume_lots", Decimal("-1"))
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError):
+        calculate_broker_unrealized_pnl_money(account, 1.08000, BROKER_CTX)
+    assert account.balance == snap["balance"]
+    assert account.quantity_mode == snap["quantity_mode"]
+    assert len(account.open_positions) == 1
+    assert account.open_positions[0].volume_lots == Decimal("-1")
+
+
+def test_broker_unrealized_pnl_rejects_invalid_price_without_mutation():
+    account, _pos = broker_account_with_position()
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError):
+        calculate_broker_unrealized_pnl_money(account, float("nan"), BROKER_CTX)
+    assert_account_unchanged(account, snap)
+
+
+def test_broker_equity_money_calculations_and_return_type():
+    account, _p1 = broker_account_with_position(action="BUY", entry=1.08000, lots=Decimal("0.01"), balance=1000.0)
+    open_broker_position(account, "SELL", 1.08100, Decimal("0.02"), 1.08200, EURUSDm_EXNESS_STANDARD_SPEC)
+    snap = snapshot_account(account)
+
+    equity = calculate_broker_equity_money(account, 1.08050, BROKER_CTX)
+    unrealized = calculate_broker_unrealized_pnl_money(account, 1.08050, BROKER_CTX)
+    assert equity == Decimal(str(1000.0)) + unrealized
+    assert equity == Decimal("1001.5")
+    assert isinstance(equity, Decimal)
+    assert_account_unchanged(account, snap)
+
+    # negative floating
+    equity_neg = calculate_broker_equity_money(account, 1.09000, BROKER_CTX)
+    assert equity_neg < Decimal("1000.0")
+    assert isinstance(equity_neg, Decimal)
+
+
+def test_broker_equity_money_empty_account_and_invalid_inputs():
+    account = create_account(1000.0)
+    account.quantity_mode = QuantityMode.BROKER_LOTS_MT5
+    assert calculate_broker_equity_money(account, 1.08000, BROKER_CTX) == Decimal("1000.0")
+
+    account, _ = broker_account_with_position()
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError):
+        calculate_broker_equity_money(account, 1.08000, MonetaryContext(mode=QuantityMode.LEGACY_BASE_UNITS))
+    assert_account_unchanged(account, snap)
+
+    account.balance = float("nan")
+    with pytest.raises(ValueError, match="Account balance must be a finite number"):
+        calculate_broker_equity_money(account, 1.08000, BROKER_CTX)

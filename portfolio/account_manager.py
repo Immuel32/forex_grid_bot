@@ -1,6 +1,6 @@
 import math
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 from config.broker_spec import (
     BrokerSymbolSpec,
@@ -11,6 +11,7 @@ from config.broker_spec import (
 )
 from config.quantity import QuantityMode
 from config.settings import INITIAL_BALANCE
+from risk.monetary import MonetaryContext, calculate_pnl_money, validate_monetary_context
 
 
 def _validate_legacy_quantity(quantity) -> float:
@@ -309,21 +310,27 @@ def open_position(
     # Enforce account-level quantity-mode invariant before mutating the account.
     # open_position is legacy-only: it may establish LEGACY_BASE_UNITS but must
     # never operate on a BROKER_LOTS_MT5 account.
-    account_mode = validate_account_quantity_mode(account)
-    if account_mode is QuantityMode.BROKER_LOTS_MT5:
-        raise ValueError(
-            "Cannot open legacy position on BROKER_LOTS_MT5 account."
-        )
+    account_mode_before_validation = account.quantity_mode
+    try:
+        account_mode = validate_account_quantity_mode(account)
+        if account_mode is QuantityMode.BROKER_LOTS_MT5:
+            raise ValueError(
+                "Cannot open legacy position on BROKER_LOTS_MT5 account."
+            )
 
-    position = Position(
-        position_id=account.next_position_id,
-        action=action,
-        entry_price=entry_price,
-        quantity=quantity,
-        stop_loss_price=stop_loss_price,
-        quantity_mode=QuantityMode.LEGACY_BASE_UNITS,
-        volume_lots=None,
-    )
+        position = Position(
+            position_id=account.next_position_id,
+            action=action,
+            entry_price=entry_price,
+            quantity=quantity,
+            stop_loss_price=stop_loss_price,
+            quantity_mode=QuantityMode.LEGACY_BASE_UNITS,
+            volume_lots=None,
+        )
+    except Exception:
+        # No account mutation has occurred; restore any validator-established mode.
+        account.quantity_mode = account_mode_before_validation
+        raise
 
     account.open_positions.append(position)
     account.next_position_id += 1
@@ -382,21 +389,27 @@ def open_broker_position(
     # corrupted, and non-Position state. It may intentionally establish mode for
     # legacy-compatible unset-mode accounts with valid positions, but we reject
     # any established legacy mode below before mutating.
-    account_mode = validate_account_quantity_mode(account)
-    if account_mode is QuantityMode.LEGACY_BASE_UNITS:
-        raise ValueError("Cannot open broker position on LEGACY_BASE_UNITS account.")
-    if account_mode is not None and account_mode is not QuantityMode.BROKER_LOTS_MT5:
-        raise ValueError("Account quantity_mode is incompatible for broker positions.")
+    account_mode_before_validation = account.quantity_mode
+    try:
+        account_mode = validate_account_quantity_mode(account)
+        if account_mode is QuantityMode.LEGACY_BASE_UNITS:
+            raise ValueError("Cannot open broker position on LEGACY_BASE_UNITS account.")
+        if account_mode is not None and account_mode is not QuantityMode.BROKER_LOTS_MT5:
+            raise ValueError("Account quantity_mode is incompatible for broker positions.")
 
-    position = Position(
-        position_id=account.next_position_id,
-        action=action,
-        entry_price=entry_price,
-        quantity=float(canonical_volume),
-        stop_loss_price=stop_loss_price,
-        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
-        volume_lots=canonical_volume,
-    )
+        position = Position(
+            position_id=account.next_position_id,
+            action=action,
+            entry_price=entry_price,
+            quantity=float(canonical_volume),
+            stop_loss_price=stop_loss_price,
+            quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+            volume_lots=canonical_volume,
+        )
+    except Exception:
+        # No account mutation has occurred; restore any validator-established mode.
+        account.quantity_mode = account_mode_before_validation
+        raise
 
     # All validations succeeded; mutate account atomically for this primitive.
     account.open_positions.append(position)
@@ -404,6 +417,22 @@ def open_broker_position(
     account.quantity_mode = QuantityMode.BROKER_LOTS_MT5
 
     return position
+
+
+def _validate_exit_price(exit_price) -> float:
+    if isinstance(exit_price, bool) or not isinstance(exit_price, (int, float, Decimal)):
+        raise ValueError("Exit price must be a finite number.")
+    if isinstance(exit_price, Decimal):
+        if not exit_price.is_finite():
+            raise ValueError("Exit price must be a finite number.")
+        exit_f = float(exit_price)
+    else:
+        if not math.isfinite(exit_price):
+            raise ValueError("Exit price must be a finite number.")
+        exit_f = float(exit_price)
+    if exit_f <= 0:
+        raise ValueError("Exit price must be greater than zero.")
+    return exit_f
 
 
 def calculate_position_pnl(
@@ -419,8 +448,7 @@ def calculate_position_pnl(
     if position.quantity_mode is not QuantityMode.LEGACY_BASE_UNITS:
         raise ValueError("Legacy P&L calculation requires LEGACY_BASE_UNITS position.")
 
-    if current_price <= 0:
-        raise ValueError("Current price must be greater than zero.")
+    current_price = _validate_exit_price(current_price)
 
     # This simplified model treats quantity as EUR units.
     price_change = current_price - position.entry_price
@@ -429,6 +457,152 @@ def calculate_position_pnl(
         price_change = -price_change
 
     return price_change * position.quantity
+
+
+def _validate_broker_monetary_context(ctx: MonetaryContext) -> MonetaryContext:
+    ctx = validate_monetary_context(ctx)
+    if ctx.mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("BROKER_LOTS_MT5 MonetaryContext is required.")
+    if ctx.broker_spec is None or not isinstance(ctx.broker_spec, BrokerSymbolSpec):
+        raise ValueError("broker_spec must be a BrokerSymbolSpec.")
+    return ctx
+
+
+def _validate_account_balance_decimal(account: Account) -> Decimal:
+    balance = getattr(account, "balance", None)
+    if isinstance(balance, bool) or not isinstance(balance, (int, float, Decimal)):
+        raise ValueError("Account balance must be a finite number.")
+    balance_dec = Decimal(str(balance))
+    if not balance_dec.is_finite():
+        raise ValueError("Account balance must be a finite number.")
+    return balance_dec
+
+
+def calculate_broker_position_pnl_money(
+    position: Position,
+    exit_price,
+    ctx: MonetaryContext,
+) -> Decimal:
+    """Calculate broker-lot monetary P&L using canonical volume_lots.
+
+    Broker P&L must never use the legacy quantity mirror. This helper delegates
+    to risk.monetary.calculate_pnl_money() and returns Decimal USD for verified
+    EURUSDm specs.
+    """
+    ctx = _validate_broker_monetary_context(ctx)
+
+    mode = _validate_position_state_for_account(position)
+    if mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("Broker P&L calculation requires BROKER_LOTS_MT5 position.")
+
+    exit_dec = Decimal(str(_validate_exit_price(exit_price)))
+
+    # Canonical broker quantity only. Never use position.quantity.
+    return calculate_pnl_money(
+        action=position.action,
+        entry_price=position.entry_price,
+        exit_price=exit_dec,
+        quantity=position.volume_lots,
+        ctx=ctx,
+    )
+
+
+def calculate_broker_position_unrealized_pnl_money(
+    position: Position,
+    current_price,
+    ctx: MonetaryContext,
+) -> Decimal:
+    """Calculate unrealized broker-lot monetary P&L at a current market price.
+
+    Treats current_price as a hypothetical exit price and delegates to
+    calculate_broker_position_pnl_money() to avoid duplicating monetary formulas.
+    Stop-loss is not required.
+    """
+    return calculate_broker_position_pnl_money(position, current_price, ctx)
+
+
+def calculate_broker_unrealized_pnl_money(
+    account: Account,
+    current_price,
+    ctx: MonetaryContext,
+) -> Decimal:
+    """Calculate total unrealized broker-lot monetary P&L for an account.
+
+    Assumes all open broker positions belong to the same broker symbol and
+    monetary context as `ctx`. Current model does not support per-position
+    symbols or multi-symbol price maps.
+    """
+    if not isinstance(account, Account):
+        raise ValueError("Account must be an Account.")
+
+    account_mode_before = getattr(account, "quantity_mode", None)
+    if account_mode_before is not QuantityMode.BROKER_LOTS_MT5:
+        # Read-only API: do not allow validate_account_quantity_mode() to
+        # establish or mutate an unset/invalid/legacy mode.
+        raise ValueError("Account quantity_mode must be BROKER_LOTS_MT5.")
+
+    ctx = _validate_broker_monetary_context(ctx)
+    _validate_exit_price(current_price)
+
+    open_positions = getattr(account, "open_positions", None)
+    if not isinstance(open_positions, list):
+        raise ValueError("Account open_positions must be a list.")
+    closed_positions = getattr(account, "closed_positions", None)
+    if not isinstance(closed_positions, list):
+        raise ValueError("Account closed_positions must be a list.")
+
+    account_mode = validate_account_quantity_mode(account)
+    if account_mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("Account quantity_mode must be BROKER_LOTS_MT5.")
+    if getattr(account, "quantity_mode", None) != account_mode_before:
+        # Defensive guard: read-only API must not mutate account mode.
+        account.quantity_mode = account_mode_before
+        raise ValueError("Read-only broker P&L calculation must not mutate account quantity_mode.")
+
+    with localcontext() as decimal_ctx:
+        decimal_ctx.prec = 28
+        total = Decimal("0")
+        for position in open_positions:
+            total += calculate_broker_position_unrealized_pnl_money(
+                position, current_price, ctx
+            )
+
+    if not total.is_finite():
+        raise ValueError("Unrealized P&L result must be finite.")
+    return total
+
+
+def calculate_broker_equity_money(
+    account: Account,
+    current_price,
+    ctx: MonetaryContext,
+) -> Decimal:
+    """Calculate broker account equity as balance plus unrealized P&L.
+
+    Equity = Decimal(str(account.balance)) + total unrealized P&L
+    Returns Decimal; does not mutate account state.
+    """
+    if not isinstance(account, Account):
+        raise ValueError("Account must be an Account.")
+
+    account_mode_before = getattr(account, "quantity_mode", None)
+    if account_mode_before is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("Account quantity_mode must be BROKER_LOTS_MT5.")
+
+    balance_dec = _validate_account_balance_decimal(account)
+    unrealized = calculate_broker_unrealized_pnl_money(account, current_price, ctx)
+
+    if getattr(account, "quantity_mode", None) != account_mode_before:
+        account.quantity_mode = account_mode_before
+        raise ValueError("Read-only broker equity calculation must not mutate account quantity_mode.")
+
+    with localcontext() as decimal_ctx:
+        decimal_ctx.prec = 28
+        equity = balance_dec + unrealized
+
+    if not equity.is_finite():
+        raise ValueError("Equity result must be finite.")
+    return equity
 
 
 def calculate_unrealized_pnl(
@@ -466,8 +640,7 @@ def close_position(
 ) -> float:
     """Close a simulated position and update the account balance."""
 
-    if current_price <= 0:
-        raise ValueError("Current price must be greater than zero.")
+    current_price = _validate_exit_price(current_price)
 
     # Validate full account state before mutating it. This detects direct
     # append/corruption of mixed or malformed positions.
@@ -503,3 +676,88 @@ def close_position(
     # Sticky account mode invariant: closing the last open position must NOT
     # reset account.quantity_mode.
     return pnl
+
+
+def close_broker_position(
+    account: Account,
+    position_id: int,
+    exit_price,
+    ctx: MonetaryContext,
+) -> Decimal:
+    """Close a broker-lot position and update account balance by monetary P&L.
+
+    Uses canonical Position.volume_lots and risk.monetary.calculate_pnl_money().
+    Does not change legacy close_position() behavior or record schema.
+    """
+    if not isinstance(account, Account):
+        raise ValueError("Account must be an Account.")
+
+    ctx = _validate_broker_monetary_context(ctx)
+
+    exit_price_valid = _validate_exit_price(exit_price)
+    exit_price_dec = Decimal(str(exit_price_valid))
+
+    account_mode = validate_account_quantity_mode(account)
+    if account_mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("Account must be an established BROKER_LOTS_MT5 account.")
+
+    position = next(
+        (
+            item
+            for item in account.open_positions
+            if getattr(item, "position_id", None) == position_id
+        ),
+        None,
+    )
+    if position is None:
+        raise ValueError("Position not found.")
+
+    # Validate target position and calculate P&L before any account mutation.
+    pnl_money = calculate_broker_position_pnl_money(position, exit_price_dec, ctx)
+
+    closed_record = {
+        "position_id": position.position_id,
+        "action": position.action,
+        "entry_price": position.entry_price,
+        "exit_price": exit_price_valid,
+        "quantity_mode": QuantityMode.BROKER_LOTS_MT5.value,
+        "volume_lots": position.volume_lots,
+        "pnl_money": pnl_money,
+    }
+
+    snapshot = {
+        "balance": account.balance,
+        "open_positions": list(account.open_positions),
+        "closed_positions": list(account.closed_positions),
+        "quantity_mode": account.quantity_mode,
+        "next_position_id": account.next_position_id,
+    }
+
+    try:
+        with localcontext() as decimal_ctx:
+            decimal_ctx.prec = 28
+            balance_dec = Decimal(str(account.balance))
+            if not balance_dec.is_finite():
+                raise ValueError("Account balance must be a finite number.")
+            new_balance_dec = balance_dec + pnl_money
+            if not new_balance_dec.is_finite():
+                raise ValueError("Resulting account balance must be finite.")
+
+        new_balance = float(new_balance_dec)
+        if not math.isfinite(new_balance):
+            raise ValueError("Resulting account balance must be finite.")
+
+        account.balance = new_balance
+        account.open_positions.remove(position)
+        account.closed_positions.append(closed_record)
+        # Sticky mode: never reset after last broker position closes.
+        account.quantity_mode = QuantityMode.BROKER_LOTS_MT5
+    except Exception:
+        account.balance = snapshot["balance"]
+        account.open_positions = snapshot["open_positions"]
+        account.closed_positions = snapshot["closed_positions"]
+        account.quantity_mode = snapshot["quantity_mode"]
+        account.next_position_id = snapshot["next_position_id"]
+        raise
+
+    return pnl_money

@@ -151,10 +151,19 @@ def _validate_positive_money(value, field_name: str) -> Decimal:
     return dec
 
 
-def _calculate_open_risk_money_broker(
+def calculate_broker_open_risk_money(
     positions: list[Position],
     ctx: MonetaryContext,
 ) -> Decimal:
+    """Calculate combined planned monetary risk for broker-lot open positions.
+
+    Uses canonical Position.volume_lots and calculate_trade_risk_money().
+    Rejects invalid/mixed/corrupted broker position state and missing stop-loss.
+    """
+    ctx = validate_monetary_context(ctx)
+    if ctx.mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("calculate_broker_open_risk_money requires BROKER_LOTS_MT5 mode.")
+
     total = Decimal("0")
     for position in positions:
         validate_broker_position_quantity_state(position)
@@ -164,8 +173,8 @@ def _calculate_open_risk_money_broker(
                 f"Position {position.position_id} has no recorded stop-loss."
             )
 
-        # Broker sizing uses canonical volume_lots exclusively. The float
-        # quantity mirror is compatibility-only and must never drive risk.
+        # Broker sizing/execution uses canonical volume_lots exclusively. The
+        # float quantity mirror is compatibility-only and must never drive risk.
         total += calculate_trade_risk_money(
             entry_price=position.entry_price,
             stop_loss_price=position.stop_loss_price,
@@ -173,6 +182,14 @@ def _calculate_open_risk_money_broker(
             ctx=ctx,
         )
     return total
+
+
+def _calculate_open_risk_money_broker(
+    positions: list[Position],
+    ctx: MonetaryContext,
+) -> Decimal:
+    """Backward-compatible internal alias for broker open-risk calculation."""
+    return calculate_broker_open_risk_money(positions, ctx)
 
 
 def calculate_position_size_lots(
@@ -248,7 +265,7 @@ def calculate_position_size_lots(
         "Maximum daily loss",
     )
 
-    current_open_risk = _calculate_open_risk_money_broker(positions, monetary_context)
+    current_open_risk = calculate_broker_open_risk_money(positions, monetary_context)
 
     remaining_open_risk = total_risk_limit - current_open_risk
     remaining_daily_risk = max_daily_loss - daily_loss_dec - current_open_risk

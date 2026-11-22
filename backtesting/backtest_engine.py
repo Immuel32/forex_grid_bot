@@ -2,7 +2,14 @@ import math
 from decimal import Decimal, localcontext
 
 from config.instrument import EURUSD_SPEC, InstrumentSpec, normalize_price
-from portfolio.account_manager import Account, close_position
+from config.quantity import QuantityMode
+from portfolio.account_manager import (
+    Account,
+    close_broker_position,
+    close_position,
+    validate_account_quantity_mode,
+)
+from risk.monetary import MonetaryContext, validate_monetary_context
 
 def calculate_exit_prices(
     action: str,
@@ -46,6 +53,83 @@ def calculate_exit_prices(
         "stop_loss": stop_loss,
     }
 
+def _validate_trigger_price(
+    value,
+    field_name: str,
+    *,
+    legacy_message: str | None = None,
+) -> float:
+    error_message = legacy_message or f"{field_name} must be a finite number greater than zero."
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ValueError(error_message)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(error_message)
+        numeric = float(value)
+    else:
+        if not math.isfinite(value):
+            raise ValueError(error_message)
+        numeric = float(value)
+    if numeric <= 0:
+        raise ValueError(error_message)
+    return numeric
+
+
+def _evaluate_exit_trigger(
+    action: str,
+    take_profit,
+    stop_loss,
+    candle_high,
+    candle_low,
+    *,
+    legacy_price_message: str | None = None,
+) -> dict | None:
+    if action not in ("BUY", "SELL"):
+        raise ValueError("Action must be BUY or SELL.")
+
+    candle_high_f = _validate_trigger_price(
+        candle_high, "Candle high", legacy_message=legacy_price_message
+    )
+    candle_low_f = _validate_trigger_price(
+        candle_low, "Candle low", legacy_message=legacy_price_message
+    )
+    if candle_low_f > candle_high_f:
+        raise ValueError("Candle low cannot exceed candle high.")
+
+    tp_f = (
+        _validate_trigger_price(take_profit, "Take-profit", legacy_message=legacy_price_message)
+        if take_profit is not None
+        else None
+    )
+    sl_f = (
+        _validate_trigger_price(stop_loss, "Stop-loss", legacy_message=legacy_price_message)
+        if stop_loss is not None
+        else None
+    )
+
+    if tp_f is None and sl_f is None:
+        raise ValueError("At least one of take_profit or stop_loss must be provided.")
+
+    if action == "BUY":
+        hit_take_profit = tp_f is not None and candle_high_f >= tp_f
+        hit_stop_loss = sl_f is not None and candle_low_f <= sl_f
+    else:
+        hit_take_profit = tp_f is not None and candle_low_f <= tp_f
+        hit_stop_loss = sl_f is not None and candle_high_f >= sl_f
+
+    # Conservative OHLC assumption: if both levels are touched in the same candle,
+    # assume stop-loss triggers first. Gaps may pass through a level; without
+    # tick-level data we price at the configured trigger level and do not model
+    # actual broker fills.
+    if hit_stop_loss:
+        return {"exit_price": sl_f, "reason": "STOP_LOSS"}
+
+    if hit_take_profit:
+        return {"exit_price": tp_f, "reason": "TAKE_PROFIT"}
+
+    return None
+
+
 def check_exit_trigger(
     action: str,
     take_profit: float,
@@ -54,28 +138,15 @@ def check_exit_trigger(
     candle_low: float,
 ) -> dict | None:
     """Check whether a candle triggers a position's exit."""
-
-    if action not in ("BUY", "SELL"):
-        raise ValueError("Action must be BUY or SELL.")
-
-    if min(take_profit, stop_loss, candle_high, candle_low) <= 0:
-        raise ValueError("Prices must be greater than zero.")
-
-    if candle_low > candle_high:
-        raise ValueError("Candle low cannot exceed candle high.")
-
-    # Determine whether the candle reached either exit price.
-    hit_take_profit = candle_high >= take_profit if action == "BUY" else candle_low <= take_profit
-    hit_stop_loss = candle_low <= stop_loss if action == "BUY" else candle_high >= stop_loss
-
-    # If both are touched, use the conservative stop-loss assumption.
-    if hit_stop_loss:
-        return {"exit_price": stop_loss, "reason": "STOP_LOSS"}
-
-    if hit_take_profit:
-        return {"exit_price": take_profit, "reason": "TAKE_PROFIT"}
-
-    return None
+    # Preserve legacy public validation messages for invalid price inputs.
+    return _evaluate_exit_trigger(
+        action,
+        take_profit,
+        stop_loss,
+        candle_high,
+        candle_low,
+        legacy_price_message="Prices must be greater than zero.",
+    )
 
 def manage_position_exit(
     account: Account,
@@ -124,4 +195,84 @@ def manage_position_exit(
         "exit_price": trigger["exit_price"],
         "reason": trigger["reason"],
         "pnl": pnl,
+    }
+
+
+def manage_broker_position_exit(
+    account: Account,
+    position_id: int,
+    take_profit,
+    candle_high,
+    candle_low,
+    ctx: MonetaryContext,
+) -> dict | None:
+    """Close a broker-lot position if its TP/SL is reached on the candle.
+
+    Uses canonical broker volume_lots via close_broker_position(). Stop-loss is
+    read from position.stop_loss_price; no separate SL argument is accepted.
+    TP is optional. SL-only and TP-only exits are supported; if both are
+    missing, the call is rejected. Exit pricing uses the configured trigger
+    level, which may be optimistic on gaps and does not model actual broker fills.
+    """
+    if not isinstance(account, Account):
+        raise ValueError("Account must be an Account.")
+
+    ctx = validate_monetary_context(ctx)
+    if ctx.mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("BROKER_LOTS_MT5 MonetaryContext is required.")
+
+    # Explicit pre-check: do not allow validate_account_quantity_mode() to establish
+    # an unset mode as a side effect in this broker exit manager.
+    account_mode_before = getattr(account, "quantity_mode", None)
+    if account_mode_before is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("Account must be an established BROKER_LOTS_MT5 account.")
+
+    # Validate complete account broker mode/position state before trigger evaluation.
+    account_mode = validate_account_quantity_mode(account)
+    if account_mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("Account must be an established BROKER_LOTS_MT5 account.")
+
+    position = next(
+        (
+            item
+            for item in account.open_positions
+            if getattr(item, "position_id", None) == position_id
+        ),
+        None,
+    )
+
+    if position is None:
+        raise ValueError("Position not found.")
+
+    position_mode = getattr(position, "quantity_mode", None)
+    if position_mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("Position must be a BROKER_LOTS_MT5 broker position.")
+
+    stop_loss = getattr(position, "stop_loss_price", None)
+    if take_profit is None and stop_loss is None:
+        raise ValueError("At least one of take_profit or stop_loss must be provided.")
+
+    trigger = _evaluate_exit_trigger(
+        action=position.action,
+        take_profit=take_profit,
+        stop_loss=stop_loss,
+        candle_high=candle_high,
+        candle_low=candle_low,
+    )
+
+    if trigger is None:
+        return None
+
+    pnl_money = close_broker_position(
+        account=account,
+        position_id=position_id,
+        exit_price=trigger["exit_price"],
+        ctx=ctx,
+    )
+
+    return {
+        "position_id": position_id,
+        "exit_price": trigger["exit_price"],
+        "reason": trigger["reason"],
+        "pnl_money": pnl_money,
     }
