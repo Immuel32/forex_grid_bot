@@ -10,7 +10,13 @@ from config.broker_spec import (
     is_volume_on_step,
     validate_volume_finite_and_positive,
 )
-from config.instrument import EURUSD_SPEC, InstrumentSpec, is_price_on_tick, normalize_price
+from config.instrument import (
+    EURUSD_SPEC,
+    InstrumentSpec,
+    is_price_on_tick,
+    normalize_price,
+    normalize_price_decimal,
+)
 from config.quantity import QuantityMode
 from config.settings import INITIAL_BALANCE
 from portfolio.account_manager import (
@@ -19,7 +25,13 @@ from portfolio.account_manager import (
     open_position,
     validate_account_quantity_mode,
 )
-from risk.monetary import MonetaryContext, calculate_trade_risk_money, validate_monetary_context
+from config.spread import SpreadModel
+from risk.monetary import (
+    MonetaryContext,
+    calculate_spread_aware_trade_risk_money,
+    calculate_trade_risk_money,
+    validate_monetary_context,
+)
 from risk.position_sizer import (
     calculate_broker_open_risk_money,
     calculate_position_size,
@@ -446,16 +458,15 @@ def place_simulated_broker_order(
     starting_balance=INITIAL_BALANCE,
     instrument: InstrumentSpec = EURUSD_SPEC,
     grid_spacing_pips: float = GRID_SPACING_PIPS,
+    spread_model: SpreadModel | None = None,
 ) -> dict:
     """Validate a broker-aware simulated order request and create a broker record.
 
-    Stage 3.2b.3b.2b behavior:
-    - validates request/account/price/occupancy
-    - explicit volume requests undergo broker monetary risk approval
-    - risk-approved explicit requests open a simulated broker-lot position
-    - automatic sizing (volume_lots=None) remains deferred with execution_not_implemented
-    - records broker orders in simulated_broker_orders
-    - never mutates account state on rejection
+    Stage 3.3.3b.3: optional spread_model enables spread-aware execution plumbing.
+    - No-spread behavior (spread_model=None) is preserved exactly.
+    - Spread-aware BUY entry fill = bid_to_ask(reference BID); SELL fill remains BID.
+    - Stop-loss remains BID reference trigger; grid occupancy remains BID-based.
+    - Spread-derived off-tick ASK prices are rejected deterministically.
     """
     # Best-effort normalization for record fields.
     record_action = action.upper() if isinstance(action, str) else str(action)
@@ -527,6 +538,11 @@ def place_simulated_broker_order(
     if not _is_finite_number(grid_spacing_pips) or grid_spacing_pips <= 0:
         return reject("invalid_grid_spacing")
 
+    if spread_model is not None and not isinstance(spread_model, SpreadModel):
+        return reject("invalid_spread_model")
+    spread_aware = spread_model is not None
+    spread_dec = spread_model.spread if spread_aware else None
+
     # Explicit volume is validated strictly and never rounded/floored.
     # volume_lots=None means automatic sizing requested (not performed in this stage).
     if volume_lots is not None:
@@ -573,30 +589,97 @@ def place_simulated_broker_order(
     if not price_on_tick:
         return reject("off_tick_price")
 
-    execution_price = float(_normalize_price_to_tick_decimal(price, instrument))
-    record_price = execution_price
+    reference_entry_bid_dec = _normalize_price_to_tick_decimal(price, instrument)
 
+    if spread_aware and normalized_action == "BUY":
+        try:
+            execution_price_dec = spread_model.bid_to_ask(reference_entry_bid_dec)
+        except Exception:
+            return reject("invalid_spread_model")
+        try:
+            ask_on_tick = is_price_on_tick(execution_price_dec, instrument)
+        except Exception:
+            return reject("invalid_execution_price")
+        if not ask_on_tick:
+            return reject("off_tick_execution_price")
+    else:
+        # Keep canonical value equal to reference BID; separate object allows
+        # defensive consistency checks to be exercised deterministically in tests.
+        execution_price_dec = Decimal(reference_entry_bid_dec)
+
+    # Stop-loss is an intentionally computed BID reference trigger. Normalize
+    # using the existing ROUND_HALF_UP policy, then validate post-normalization.
     try:
         stop_distance_pips = Decimal(str(grid_spacing_pips)) * instrument.pip_size
-        price_dec = Decimal(str(execution_price))
         if normalized_action == "BUY":
-            raw_stop_loss = price_dec - stop_distance_pips
+            raw_stop_loss = reference_entry_bid_dec - stop_distance_pips
         else:
-            raw_stop_loss = price_dec + stop_distance_pips
-        stop_loss_price = normalize_price(raw_stop_loss, instrument)
+            raw_stop_loss = reference_entry_bid_dec + stop_distance_pips
+        stop_loss_dec = normalize_price_decimal(raw_stop_loss, instrument)
     except Exception:
         return reject("invalid_stop_loss")
 
-    if not math.isfinite(stop_loss_price) or stop_loss_price <= 0:
+    if not stop_loss_dec.is_finite() or stop_loss_dec <= 0:
         return reject("invalid_stop_loss")
+    try:
+        stop_on_tick = is_price_on_tick(stop_loss_dec, instrument)
+    except Exception:
+        return reject("invalid_stop_loss")
+    if not stop_on_tick:
+        return reject("invalid_stop_loss")
+    if normalized_action == "BUY" and stop_loss_dec >= reference_entry_bid_dec:
+        return reject("invalid_stop_loss")
+    if normalized_action == "SELL" and stop_loss_dec <= reference_entry_bid_dec:
+        return reject("invalid_stop_loss")
+
+    if spread_aware and normalized_action == "SELL":
+        try:
+            effective_stop_ask_dec = spread_model.bid_to_ask(stop_loss_dec)
+            effective_stop_on_tick = is_price_on_tick(effective_stop_ask_dec, instrument)
+        except Exception:
+            return reject("invalid_stop_loss")
+        if not effective_stop_on_tick:
+            return reject("off_tick_execution_price")
+
+    # Stage 3.3.4: final execution-price consistency validation before sizing/risk.
+    # Use Decimal comparisons; never repair off-tick derived execution prices.
+    if spread_aware:
+        if spread_dec is None or not isinstance(spread_dec, Decimal) or not spread_dec.is_finite() or spread_dec < 0:
+            return reject("invalid_spread_model")
+        if spread_dec != spread_model.spread:
+            return reject("invalid_spread_model")
+        expected_entry = (
+            spread_model.bid_to_ask(reference_entry_bid_dec)
+            if normalized_action == "BUY"
+            else reference_entry_bid_dec
+        )
+        if execution_price_dec != expected_entry:
+            return reject("invalid_execution_price")
+        # Metadata/spread-aware stop semantics are validated by the account boundary.
+    else:
+        if execution_price_dec != reference_entry_bid_dec:
+            return reject("invalid_price")
+
+    # Explicit float conversion boundary: public/storage/legacy helper interfaces.
+    reference_entry_bid = float(reference_entry_bid_dec)
+    execution_price = float(execution_price_dec)
+    stop_loss_price = float(stop_loss_dec)
+    record_price = execution_price
     record_stop_loss = stop_loss_price
 
     try:
-        requested_level = _normalize_price_to_tick_decimal(execution_price, instrument)
-        level_occupied = any(
-            _normalize_price_to_tick_decimal(position.entry_price, instrument) == requested_level
-            for position in account.open_positions
-        )
+        requested_level = reference_entry_bid_dec
+        level_occupied = False
+        for position in account.open_positions:
+            pos_ref_bid = getattr(position, "reference_entry_bid", None)
+            pos_spread = getattr(position, "spread_at_entry", None)
+            if pos_ref_bid is not None and pos_spread is not None:
+                level_price = _normalize_price_to_tick_decimal(pos_ref_bid, instrument)
+            else:
+                level_price = _normalize_price_to_tick_decimal(position.entry_price, instrument)
+            if level_price == requested_level:
+                level_occupied = True
+                break
     except Exception:
         return reject("invalid_occupancy_state")
     if level_occupied:
@@ -609,15 +692,19 @@ def place_simulated_broker_order(
         try:
             with localcontext() as sizing_ctx:
                 sizing_ctx.prec = 28
-                sized_volume = calculate_position_size_lots(
-                    entry_price=execution_price,
-                    stop_loss_price=stop_loss_price,
+                sizing_kwargs = dict(
+                    entry_price=reference_entry_bid_dec,
+                    stop_loss_price=stop_loss_dec,
                     account_balance=account.balance,
                     open_positions=account.open_positions,
                     daily_loss=daily_loss_dec,
                     starting_balance=starting_balance,
                     monetary_context=monetary_context,
                 )
+                if spread_aware:
+                    sizing_kwargs["action"] = normalized_action
+                    sizing_kwargs["spread_model"] = spread_model
+                sized_volume = calculate_position_size_lots(**sizing_kwargs)
         except (ValueError, TypeError):
             # Expected sizing/input/state validation failure from sizer or its
             # risk/monetary dependencies. Reject safely with no mutation.
@@ -656,12 +743,22 @@ def place_simulated_broker_order(
             return reject("invalid_risk_state")
 
         try:
-            proposed_risk = calculate_trade_risk_money(
-                execution_price,
-                stop_loss_price,
-                record_volume,
-                monetary_context,
-            )
+            if spread_aware:
+                proposed_risk = calculate_spread_aware_trade_risk_money(
+                    action=normalized_action,
+                    entry_bid=reference_entry_bid_dec,
+                    stop_bid=stop_loss_dec,
+                    quantity=record_volume,
+                    ctx=monetary_context,
+                    spread_model=spread_model,
+                )
+            else:
+                proposed_risk = calculate_trade_risk_money(
+                    execution_price_dec,
+                    stop_loss_dec,
+                    record_volume,
+                    monetary_context,
+                )
             current_open_risk = calculate_broker_open_risk_money(
                 account.open_positions,
                 monetary_context,
@@ -705,14 +802,18 @@ def place_simulated_broker_order(
         account.closed_positions = snapshot["closed_positions"]
 
     try:
-        position = open_broker_position(
+        open_kwargs = dict(
             account=account,
             action=normalized_action,
-            entry_price=execution_price,
+            entry_price=execution_price_dec,
             volume_lots=record_volume,
             stop_loss_price=stop_loss_price,
             broker_spec=broker_spec,
         )
+        if spread_aware:
+            open_kwargs["reference_entry_bid"] = reference_entry_bid_dec
+            open_kwargs["spread_at_entry"] = spread_dec
+        position = open_broker_position(**open_kwargs)
     except (ValueError, TypeError):
         _rollback_account_to_snapshot()
         return _reject_broker_order(

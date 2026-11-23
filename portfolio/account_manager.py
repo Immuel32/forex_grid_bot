@@ -11,7 +11,13 @@ from config.broker_spec import (
 )
 from config.quantity import QuantityMode
 from config.settings import INITIAL_BALANCE
-from risk.monetary import MonetaryContext, calculate_pnl_money, validate_monetary_context
+from config.spread import SpreadModel
+from risk.monetary import (
+    MonetaryContext,
+    calculate_pnl_money,
+    calculate_spread_aware_pnl_money,
+    validate_monetary_context,
+)
 
 
 def _validate_legacy_quantity(quantity) -> float:
@@ -82,6 +88,69 @@ def _validate_quantity_mode(quantity_mode) -> QuantityMode:
     return quantity_mode
 
 
+def _validate_optional_positive_decimal(
+    value, field_name: str
+) -> Decimal | None:
+    """Validate optional finite strictly positive Decimal metadata."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite positive number.")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{field_name} must be a finite positive number.")
+        dec = Decimal(str(value))
+    else:
+        raise ValueError(f"{field_name} must be a finite positive number.")
+    if not dec.is_finite():
+        raise ValueError(f"{field_name} must be a finite positive number.")
+    if dec <= 0:
+        raise ValueError(f"{field_name} must be greater than zero.")
+    return dec
+
+
+def _validate_optional_non_negative_decimal(
+    value, field_name: str
+) -> Decimal | None:
+    """Validate optional finite non-negative Decimal metadata."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite non-negative number.")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{field_name} must be a finite non-negative number.")
+        dec = Decimal(str(value))
+    else:
+        raise ValueError(f"{field_name} must be a finite non-negative number.")
+    if not dec.is_finite():
+        raise ValueError(f"{field_name} must be a finite non-negative number.")
+    if dec < 0:
+        raise ValueError(f"{field_name} must be greater than or equal to zero.")
+    return dec
+
+
+def _validate_spread_metadata(reference_entry_bid, spread_at_entry) -> tuple[Decimal | None, Decimal | None]:
+    """Validate spread metadata pairing and value constraints.
+
+    The two fields must be both present or both absent. Validation is
+    deterministic and does not change global Decimal context.
+    """
+    has_ref = reference_entry_bid is not None
+    has_spread = spread_at_entry is not None
+    if has_ref != has_spread:
+        raise ValueError(
+            "reference_entry_bid and spread_at_entry must both be present or both be absent."
+        )
+    ref_dec = _validate_optional_positive_decimal(reference_entry_bid, "reference_entry_bid")
+    spread_dec = _validate_optional_non_negative_decimal(spread_at_entry, "spread_at_entry")
+    return ref_dec, spread_dec
+
+
 @dataclass
 class Position:
     """Represent one simulated EUR/USD trading position.
@@ -103,6 +172,8 @@ class Position:
     stop_loss_price: float | None = None
     quantity_mode: QuantityMode = QuantityMode.LEGACY_BASE_UNITS
     volume_lots: Decimal | None = None
+    reference_entry_bid: Decimal | None = None
+    spread_at_entry: Decimal | None = None
 
     def __post_init__(self) -> None:
         self._validate_and_normalize_state()
@@ -112,11 +183,23 @@ class Position:
         mode = _validate_quantity_mode(self.quantity_mode)
         object.__setattr__(self, "quantity_mode", mode)
 
+        ref_bid, spread = _validate_spread_metadata(
+            getattr(self, "reference_entry_bid", None),
+            getattr(self, "spread_at_entry", None),
+        )
+        object.__setattr__(self, "reference_entry_bid", ref_bid)
+        object.__setattr__(self, "spread_at_entry", spread)
+        has_spread_metadata = ref_bid is not None
+
         if mode is QuantityMode.LEGACY_BASE_UNITS:
             object.__setattr__(self, "quantity", _validate_legacy_quantity(self.quantity))
             if self.volume_lots is not None:
                 raise ValueError("Legacy positions must not include volume_lots.")
+            if has_spread_metadata:
+                raise ValueError("Legacy positions must not include spread metadata.")
             object.__setattr__(self, "volume_lots", None)
+            object.__setattr__(self, "reference_entry_bid", None)
+            object.__setattr__(self, "spread_at_entry", None)
             return
 
         if mode is QuantityMode.BROKER_LOTS_MT5:
@@ -129,6 +212,10 @@ class Position:
             # dataclasses.replace(..., volume_lots=...) from creating inconsistent
             # state when the old mirrored quantity is carried over.
             object.__setattr__(self, "quantity", float(lots))
+            # Spread metadata is optional for broker positions. Stage 3.3.3b.1
+            # intentionally does not enforce execution-price consistency with
+            # reference_entry_bid + spread_at_entry; that is deferred to execution
+            # wiring/canonical normalization in Stage 3.3.4.
             return
 
         raise ValueError("Unsupported quantity mode.")
@@ -141,9 +228,15 @@ class Position:
             object.__setattr__(self, key, value)
             return
 
-        # Quantity-mode invariants are security/correctness critical. Block direct
-        # mutation of mode/quantity fields; require construction of a new Position.
-        if key in {"quantity_mode", "quantity", "volume_lots"}:
+        # Quantity-mode/spread-metadata invariants are security/correctness
+        # critical. Block direct mutation after construction.
+        if key in {
+            "quantity_mode",
+            "quantity",
+            "volume_lots",
+            "reference_entry_bid",
+            "spread_at_entry",
+        }:
             raise AttributeError(
                 f"Position.{key} is immutable after construction; create a new Position."
             )
@@ -154,6 +247,39 @@ class Position:
 def _position_state_error(position, message: str) -> ValueError:
     position_id = getattr(position, "position_id", "?")
     return ValueError(f"Position {position_id} {message}")
+
+
+def _validate_position_spread_metadata_state(position: Position, mode: QuantityMode) -> None:
+    """Validate optional spread metadata without enforcing execution-price consistency."""
+    reference_entry_bid = getattr(position, "reference_entry_bid", None)
+    spread_at_entry = getattr(position, "spread_at_entry", None)
+
+    has_ref = reference_entry_bid is not None
+    has_spread = spread_at_entry is not None
+    if has_ref != has_spread:
+        raise _position_state_error(
+            position,
+            "has malformed spread metadata: reference_entry_bid and spread_at_entry must both be present or both be absent.",
+        )
+    if not has_ref:
+        return
+
+    if mode is QuantityMode.LEGACY_BASE_UNITS:
+        raise _position_state_error(
+            position, "has malformed legacy state: spread metadata must be None."
+        )
+    if mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise _position_state_error(position, "has unsupported quantity_mode.")
+
+    if isinstance(reference_entry_bid, bool) or not isinstance(reference_entry_bid, Decimal):
+        raise _position_state_error(position, "has invalid reference_entry_bid.")
+    if not reference_entry_bid.is_finite() or reference_entry_bid <= 0:
+        raise _position_state_error(position, "has invalid reference_entry_bid.")
+
+    if isinstance(spread_at_entry, bool) or not isinstance(spread_at_entry, Decimal):
+        raise _position_state_error(position, "has invalid spread_at_entry.")
+    if not spread_at_entry.is_finite() or spread_at_entry < 0:
+        raise _position_state_error(position, "has invalid spread_at_entry.")
 
 
 def _validate_position_state_for_account(position: Position) -> QuantityMode:
@@ -182,6 +308,7 @@ def _validate_position_state_for_account(position: Position) -> QuantityMode:
             raise _position_state_error(
                 position, "has malformed legacy state: volume_lots must be None."
             )
+        _validate_position_spread_metadata_state(position, mode)
         return mode
 
     if mode is QuantityMode.BROKER_LOTS_MT5:
@@ -195,6 +322,7 @@ def _validate_position_state_for_account(position: Position) -> QuantityMode:
                 position,
                 "has malformed broker state: quantity mirror does not match volume_lots.",
             )
+        _validate_position_spread_metadata_state(position, mode)
         return mode
 
     raise _position_state_error(position, "has unsupported quantity_mode.")
@@ -348,12 +476,32 @@ def open_broker_position(
     volume_lots,
     stop_loss_price: float | None,
     broker_spec: BrokerSymbolSpec,
+    reference_entry_bid: Decimal | None = None,
+    spread_at_entry: Decimal | None = None,
 ) -> Position:
     """Record a validated broker-lot position in the account.
 
     This is an account mutation primitive for BROKER_LOTS_MT5 positions. It does
     not perform sizing, risk approval, order recording, or P&L handling.
     Explicit volume_lots is validated strictly and never rounded/floored.
+
+    entry_price is the actual execution fill. stop_loss_price is the BID
+    reference stop trigger. Optional spread metadata may be supplied only for
+    broker positions and must be supplied/omitted together.
+
+    Stage 3.3.4 contract:
+    - Canonical execution-price consistency is validated defensively.
+    - For spread-aware positions, entry_price must be exactly consistent with
+      reference_entry_bid/spread_at_entry (BUY: ref+spread, SELL: ref) using
+      exact Decimal comparison. No approximate float tolerance is used.
+    - The public float-based API is preserved. To avoid float-representation
+      precision loss at this boundary, entry_price may be provided as a Decimal
+      canonical execution price (additive path). When float/int is provided, the
+      canonical value is Decimal(str(entry_price)).
+    - Position.entry_price remains float for storage/API compatibility; callers
+      that require lossless canonical representation should pass Decimal and/or
+      use reference_entry_bid+spread_at_entry metadata.
+    - Legacy/no-spread positions do not require spread metadata.
     """
     if not isinstance(account, Account):
         raise ValueError("Account must be an Account.")
@@ -364,14 +512,25 @@ def open_broker_position(
     if action not in ("BUY", "SELL"):
         raise ValueError("Action must be BUY or SELL.")
 
-    if isinstance(entry_price, bool) or not isinstance(entry_price, (int, float)):
+    if isinstance(entry_price, bool):
         raise ValueError("Entry price must be a finite number.")
-    if not math.isfinite(entry_price):
+    if isinstance(entry_price, Decimal):
+        entry_dec = entry_price
+    elif isinstance(entry_price, (int, float)):
+        if not math.isfinite(entry_price):
+            raise ValueError("Entry price must be a finite number.")
+        entry_dec = Decimal(str(entry_price))
+    else:
         raise ValueError("Entry price must be a finite number.")
-    if entry_price <= 0:
+
+    if not entry_dec.is_finite():
+        raise ValueError("Entry price must be a finite number.")
+    if entry_dec <= 0:
         raise ValueError("Entry price must be greater than zero.")
 
     canonical_volume = _validate_broker_position_volume(volume_lots, broker_spec)
+    ref_bid_dec, spread_dec = _validate_spread_metadata(reference_entry_bid, spread_at_entry)
+    has_spread_metadata = ref_bid_dec is not None
 
     if stop_loss_price is not None:
         if isinstance(stop_loss_price, bool) or not isinstance(stop_loss_price, (int, float)):
@@ -380,10 +539,35 @@ def open_broker_position(
             raise ValueError("Stop-loss price must be a finite number.")
         if stop_loss_price <= 0:
             raise ValueError("Stop-loss price must be greater than zero.")
-        if action == "BUY" and stop_loss_price >= entry_price:
+        stop_dec = Decimal(str(stop_loss_price))
+        # For spread-aware positions, stop_loss_price is a BID reference trigger
+        # and must be validated against the BID reference, not ASK execution fill.
+        stop_reference = ref_bid_dec if has_spread_metadata else entry_dec
+        if action == "BUY" and stop_dec >= stop_reference:
             raise ValueError("BUY stop-loss must be below the entry price.")
-        if action == "SELL" and stop_loss_price <= entry_price:
+        if action == "SELL" and stop_dec <= stop_reference:
             raise ValueError("SELL stop-loss must be above the entry price.")
+    else:
+        stop_dec = None
+
+    # Stage 3.3.4 defensive execution-price consistency checks. These protect the
+    # account boundary from contradictory broker-position inputs. They use exact
+    # Decimal comparisons and do not require spread metadata for legacy/no-spread.
+    if has_spread_metadata:
+        if ref_bid_dec is None or spread_dec is None:
+            raise ValueError("Spread metadata is incomplete.")
+        if not ref_bid_dec.is_finite() or ref_bid_dec <= 0:
+            raise ValueError("reference_entry_bid must be finite and positive.")
+        if not spread_dec.is_finite() or spread_dec < 0:
+            raise ValueError("spread_at_entry must be finite and non-negative.")
+        expected_entry = ref_bid_dec + spread_dec if action == "BUY" else ref_bid_dec
+        if entry_dec != expected_entry:
+            raise ValueError(
+                "Spread-aware broker position entry_price is inconsistent with reference_entry_bid/spread_at_entry."
+            )
+        if stop_dec is not None and stop_dec == ref_bid_dec:
+            # Direction checks above already reject equal; keep explicit guard.
+            raise ValueError("Stop-loss must not equal reference entry BID.")
 
     # Validate account invariant before any mutation. This rejects mixed-mode,
     # corrupted, and non-Position state. It may intentionally establish mode for
@@ -400,11 +584,13 @@ def open_broker_position(
         position = Position(
             position_id=account.next_position_id,
             action=action,
-            entry_price=entry_price,
+            entry_price=float(entry_dec),
             quantity=float(canonical_volume),
             stop_loss_price=stop_loss_price,
             quantity_mode=QuantityMode.BROKER_LOTS_MT5,
             volume_lots=canonical_volume,
+            reference_entry_bid=ref_bid_dec,
+            spread_at_entry=spread_dec,
         )
     except Exception:
         # No account mutation has occurred; restore any validator-established mode.
@@ -485,9 +671,12 @@ def calculate_broker_position_pnl_money(
 ) -> Decimal:
     """Calculate broker-lot monetary P&L using canonical volume_lots.
 
-    Broker P&L must never use the legacy quantity mirror. This helper delegates
-    to risk.monetary.calculate_pnl_money() and returns Decimal USD for verified
-    EURUSDm specs.
+    Broker P&L must never use the legacy quantity mirror. For spread-aware
+    broker positions with reference_entry_bid/spread_at_entry metadata, P&L uses
+    calculate_spread_aware_pnl_money() on BID reference prices so the canonical
+    execution price is preserved exactly (no rounded float entry_price). For
+    broker positions without spread metadata, the existing no-spread calculation
+    is preserved exactly.
     """
     ctx = _validate_broker_monetary_context(ctx)
 
@@ -497,7 +686,21 @@ def calculate_broker_position_pnl_money(
 
     exit_dec = Decimal(str(_validate_exit_price(exit_price)))
 
+    reference_entry_bid = getattr(position, "reference_entry_bid", None)
+    spread_at_entry = getattr(position, "spread_at_entry", None)
+    has_spread_metadata = reference_entry_bid is not None and spread_at_entry is not None
+
     # Canonical broker quantity only. Never use position.quantity.
+    if has_spread_metadata:
+        return calculate_spread_aware_pnl_money(
+            action=position.action,
+            entry_bid=reference_entry_bid,
+            exit_bid=exit_dec,
+            quantity=position.volume_lots,
+            ctx=ctx,
+            spread_model=SpreadModel(spread_at_entry),
+        )
+
     return calculate_pnl_money(
         action=position.action,
         entry_price=position.entry_price,

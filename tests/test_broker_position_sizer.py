@@ -402,6 +402,109 @@ def test_public_broker_open_risk_helper_valid_positions():
     assert risk == Decimal("3.00")
 
 
+def _make_broker_position_with_spread(
+    *,
+    position_id: int,
+    action: str,
+    reference_entry_bid,
+    spread_at_entry,
+    stop_loss_price,
+    volume_lots,
+):
+    return Position(
+        position_id=position_id,
+        action=action,
+        entry_price=reference_entry_bid if action == "SELL" else reference_entry_bid + spread_at_entry,
+        stop_loss_price=stop_loss_price,
+        quantity=float(volume_lots),
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+        volume_lots=Decimal(str(volume_lots)),
+        reference_entry_bid=Decimal(str(reference_entry_bid)),
+        spread_at_entry=Decimal(str(spread_at_entry)),
+    )
+
+
+def test_public_broker_open_risk_helper_uses_spread_metadata_buy():
+    spec = make_spec()
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
+    pos = _make_broker_position_with_spread(
+        position_id=1,
+        action="BUY",
+        reference_entry_bid=Decimal("1.10000"),
+        spread_at_entry=Decimal("0.00020"),
+        stop_loss_price=Decimal("1.09900"),
+        volume_lots=Decimal("0.01"),
+    )
+    from risk.position_sizer import calculate_broker_open_risk_money
+
+    # BUY risk = (entry_ask - stop_bid) * lots * contract = (1.10020 - 1.09900) * 0.01 * 100000 = 1.20
+    assert calculate_broker_open_risk_money([pos], ctx) == Decimal("1.20")
+
+
+def test_public_broker_open_risk_helper_uses_spread_metadata_sell():
+    spec = make_spec()
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
+    pos = _make_broker_position_with_spread(
+        position_id=1,
+        action="SELL",
+        reference_entry_bid=Decimal("1.10000"),
+        spread_at_entry=Decimal("0.00030"),
+        stop_loss_price=Decimal("1.10100"),
+        volume_lots=Decimal("0.02"),
+    )
+    from risk.position_sizer import calculate_broker_open_risk_money
+
+    # SELL risk = (stop_ask - entry_bid) * lots * contract = (1.10130 - 1.10000) * 0.02 * 100000 = 2.60
+    assert calculate_broker_open_risk_money([pos], ctx) == Decimal("2.60")
+
+
+def test_public_broker_open_risk_helper_mixed_metadata_and_per_position_spreads():
+    spec = make_spec()
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
+    spread_buy = _make_broker_position_with_spread(
+        position_id=1,
+        action="BUY",
+        reference_entry_bid=Decimal("1.10000"),
+        spread_at_entry=Decimal("0.00020"),
+        stop_loss_price=Decimal("1.09900"),
+        volume_lots=Decimal("0.01"),
+    )  # 1.20
+    spread_sell = _make_broker_position_with_spread(
+        position_id=2,
+        action="SELL",
+        reference_entry_bid=Decimal("1.20000"),
+        spread_at_entry=Decimal("0.00050"),
+        stop_loss_price=Decimal("1.20100"),
+        volume_lots=Decimal("0.01"),
+    )  # (1.20150-1.20000)*0.01*100000 = 1.50
+    no_spread = make_broker_position(
+        position_id=3,
+        entry_price=1.30000,
+        stop_loss_price=1.29900,
+        volume_lots=Decimal("0.01"),
+    )  # 1.00
+    from risk.position_sizer import calculate_broker_open_risk_money
+
+    assert calculate_broker_open_risk_money([spread_buy, spread_sell, no_spread], ctx) == Decimal("3.70")
+
+
+def test_public_broker_open_risk_helper_spread_metadata_wrong_side_stop_rejected():
+    spec = make_spec()
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
+    pos = _make_broker_position_with_spread(
+        position_id=1,
+        action="BUY",
+        reference_entry_bid=Decimal("1.10000"),
+        spread_at_entry=Decimal("0.00020"),
+        stop_loss_price=Decimal("1.10020"),  # equal to effective entry ask
+        volume_lots=Decimal("0.01"),
+    )
+    from risk.position_sizer import calculate_broker_open_risk_money
+
+    with pytest.raises(ValueError, match="stop_bid must be below effective entry ask|Stop-loss"):
+        calculate_broker_open_risk_money([pos], ctx)
+
+
 def test_public_broker_open_risk_helper_rejects_missing_stop_loss():
     spec = make_spec()
     ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
@@ -431,8 +534,98 @@ def test_public_broker_open_risk_helper_rejects_legacy_mixed_corrupted():
         calculate_broker_open_risk_money([corrupted], ctx)
 
 
+def test_public_broker_open_risk_helper_rejects_corrupted_spread_metadata():
+    from risk.position_sizer import calculate_broker_open_risk_money
+
+    spec = make_spec()
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
+    pos = _make_broker_position_with_spread(
+        position_id=1,
+        action="BUY",
+        reference_entry_bid=Decimal("1.10000"),
+        spread_at_entry=Decimal("0.00020"),
+        stop_loss_price=Decimal("1.09900"),
+        volume_lots=Decimal("0.01"),
+    )
+    object.__setattr__(pos, "spread_at_entry", None)
+    with pytest.raises(ValueError, match="spread metadata"):
+        calculate_broker_open_risk_money([pos], ctx)
+
+
 def test_public_broker_open_risk_helper_requires_broker_context():
     from risk.position_sizer import calculate_broker_open_risk_money
 
     with pytest.raises(ValueError, match="BROKER_LOTS_MT5"):
         calculate_broker_open_risk_money([], MonetaryContext(mode=QuantityMode.LEGACY_BASE_UNITS))
+
+
+def test_broker_sizing_account_risk_limit_integration_with_spread_metadata():
+    spec = make_spec()
+    spread_pos = _make_broker_position_with_spread(
+        position_id=1,
+        action="SELL",
+        reference_entry_bid=Decimal("1.10000"),
+        spread_at_entry=Decimal("0.00100"),
+        stop_loss_price=Decimal("1.10100"),
+        volume_lots=Decimal("0.20"),
+    )
+    from risk.position_sizer import calculate_broker_open_risk_money
+    from risk.risk_manager import calculate_max_daily_loss, calculate_max_total_open_risk, calculate_max_trade_risk
+    from config.broker_spec import floor_volume_to_step
+
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
+    open_risk = calculate_broker_open_risk_money([spread_pos], ctx)
+    assert open_risk == Decimal("40.0000000")
+
+    account_balance = Decimal("10000.00")
+    starting_balance = Decimal("10000.00")
+    lots = calculate_position_size_lots(
+        entry_price=Decimal("1.20000"),
+        stop_loss_price=Decimal("1.19900"),
+        account_balance=account_balance,
+        open_positions=[spread_pos],
+        daily_loss=Decimal("0.00"),
+        starting_balance=starting_balance,
+        broker_spec=spec,
+    )
+
+    individual = Decimal(str(calculate_max_trade_risk(float(account_balance))))
+    total = Decimal(str(calculate_max_total_open_risk(float(account_balance))))
+    daily = Decimal(str(calculate_max_daily_loss(float(starting_balance))))
+    permitted = min(individual, total - open_risk, daily - open_risk)
+    risk_per_lot = Decimal("0.001") * spec.contract_size
+    expected = floor_volume_to_step(permitted / risk_per_lot, spec)
+    assert lots == expected
+    assert lots == Decimal("0.50")
+
+
+def test_broker_sizing_account_risk_limit_blocks_when_spread_uses_budget():
+    spec = make_spec()
+    spread_pos = _make_broker_position_with_spread(
+        position_id=1,
+        action="SELL",
+        reference_entry_bid=Decimal("1.10000"),
+        spread_at_entry=Decimal("0.00100"),
+        stop_loss_price=Decimal("1.10300"),
+        volume_lots=Decimal("1.90"),
+    )
+    # SELL risk = (1.10400-1.10000)*1.90*100000 = 760.00, but total limit is 600 so this alone exceeds; constructor allows, aggregator computes.
+    # Use smaller that exactly consumes budget: 1.50 lots => (0.004)*1.5*100000=600
+    spread_pos = _make_broker_position_with_spread(
+        position_id=1,
+        action="SELL",
+        reference_entry_bid=Decimal("1.10000"),
+        spread_at_entry=Decimal("0.00100"),
+        stop_loss_price=Decimal("1.10300"),
+        volume_lots=Decimal("1.50"),
+    )
+    lots = calculate_position_size_lots(
+        entry_price=Decimal("1.20000"),
+        stop_loss_price=Decimal("1.19900"),
+        account_balance=Decimal("10000.00"),
+        open_positions=[spread_pos],
+        daily_loss=Decimal("0.00"),
+        starting_balance=Decimal("10000.00"),
+        broker_spec=spec,
+    )
+    assert lots == Decimal("0")

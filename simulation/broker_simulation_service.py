@@ -5,6 +5,7 @@ from config.broker_spec import BrokerSymbolSpec
 from config.instrument import EURUSD_SPEC, InstrumentSpec
 from config.quantity import QuantityMode
 from config.settings import INITIAL_BALANCE
+from config.spread import SpreadModel
 from execution.order_manager import place_simulated_broker_order, simulated_broker_orders
 from market.data_service import load_market_data
 from portfolio.account_manager import create_account
@@ -111,11 +112,16 @@ def run_broker_simulation(
     initial_balance: float = INITIAL_BALANCE,
     instrument: InstrumentSpec = EURUSD_SPEC,
     grid_settings: GridSettings | None = None,
+    spread: Decimal | float | str | None = None,
 ) -> dict:
     """Run a broker-aware grid simulation for BROKER_LOTS_MT5 positions.
 
     Single-symbol, single-context simulation. Broker volume_lots is authoritative;
     no legacy quantity/PnL/order/close paths are used.
+
+    `spread` is an optional fixed Decimal/price-unit spread (BID->ASK). When
+    provided, execution and risk use spread-aware semantics while grid levels,
+    signals, TP grid references, and SL triggers remain BID-based.
     """
     monetary_context, daily_loss_dec = _validate_broker_simulation_inputs(
         volume_lots=volume_lots,
@@ -132,6 +138,15 @@ def run_broker_simulation(
         grid_settings = GridSettings(grid_spacing_pips=10, number_of_levels=3)
     if not isinstance(grid_settings, GridSettings):
         raise ValueError("grid_settings must be a GridSettings.")
+
+    spread_dec = None
+    if spread is not None:
+        if isinstance(spread, SpreadModel):
+            spread_dec = spread.spread
+        else:
+            spread_dec = Decimal(str(spread))
+        if not spread_dec.is_finite() or spread_dec < 0:
+            raise ValueError("spread must be a finite non-negative number.")
 
     data = load_market_data(file_path)
     if len(data) < 2:
@@ -180,9 +195,14 @@ def run_broker_simulation(
             if position.stop_loss_price is None:
                 raise ValueError(f"Position {position.position_id} has no stop-loss.")
 
+            # Spread-aware broker positions: grid TP/SL are BID-reference levels.
+            # Use exact reference_entry_bid metadata to avoid rounded float entry fills.
+            exit_ref_bid = getattr(position, "reference_entry_bid", None)
+            if exit_ref_bid is None or getattr(position, "spread_at_entry", None) is None:
+                exit_ref_bid = position.entry_price
             exit_prices = calculate_exit_prices(
                 action=position.action,
-                entry_price=position.entry_price,
+                entry_price=exit_ref_bid,
                 grid_spacing_pips=grid_settings.grid_spacing_pips,
                 instrument=instrument,
             )
@@ -197,8 +217,11 @@ def run_broker_simulation(
             )
 
             if exit_result is not None:
+                closed_ref_bid = getattr(position, "reference_entry_bid", None)
+                if closed_ref_bid is None or getattr(position, "spread_at_entry", None) is None:
+                    closed_ref_bid = position.entry_price
                 closed_levels_this_candle.add(
-                    _normalize_to_tick_decimal(position.entry_price, instrument)
+                    _normalize_to_tick_decimal(closed_ref_bid, instrument)
                 )
                 exits_found.append({**exit_result, "time": candle_time})
                 current_daily_loss = max(Decimal("0"), current_daily_loss - exit_result["pnl_money"])
@@ -218,9 +241,12 @@ def run_broker_simulation(
         candidate_level_n = _normalize_to_tick_decimal(candidate_price, instrument)
 
         # 3. Entry protections.
+        # Spread-aware broker simulation: candidate price is BID grid reference.
+        # No-spread path remains unchanged.
+        entry_tp_ref = candidate_price
         exit_levels = calculate_exit_prices(
             action=candidate_action,
-            entry_price=candidate_price,
+            entry_price=entry_tp_ref,
             grid_spacing_pips=grid_settings.grid_spacing_pips,
             instrument=instrument,
         )
@@ -238,18 +264,20 @@ def run_broker_simulation(
         signals_found.append(
             {"action": candidate_action, "price": candidate_price, "time": candle_time}
         )
-        place_simulated_broker_order(
+        order_kwargs = dict(
             action=candidate_action,
             price=candidate_price,
             account=account,
             broker_spec=broker_spec,
-            quantity_mode=QuantityMode.BROKER_LOTS_MT5,
             volume_lots=volume_lots,
             daily_loss=current_daily_loss,
             starting_balance=initial_balance,
             instrument=instrument,
             grid_spacing_pips=grid_settings.grid_spacing_pips,
         )
+        if spread_dec is not None:
+            order_kwargs["spread_model"] = SpreadModel(spread_dec)
+        place_simulated_broker_order(**order_kwargs)
 
     broker_orders = simulated_broker_orders[starting_broker_order_count:]
     return {

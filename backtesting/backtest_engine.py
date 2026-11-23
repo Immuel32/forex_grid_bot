@@ -1,7 +1,7 @@
 import math
 from decimal import Decimal, localcontext
 
-from config.instrument import EURUSD_SPEC, InstrumentSpec, normalize_price
+from config.instrument import EURUSD_SPEC, InstrumentSpec, normalize_price, normalize_price_decimal
 from config.quantity import QuantityMode
 from portfolio.account_manager import (
     Account,
@@ -11,24 +11,45 @@ from portfolio.account_manager import (
 )
 from risk.monetary import MonetaryContext, validate_monetary_context
 
+def _coerce_exit_reference_price(entry_price) -> Decimal:
+    if isinstance(entry_price, bool):
+        raise ValueError("Entry price must be a finite number greater than zero.")
+    if isinstance(entry_price, Decimal):
+        dec = entry_price
+    elif isinstance(entry_price, (int, float)):
+        if isinstance(entry_price, float) and not math.isfinite(entry_price):
+            raise ValueError("Entry price must be a finite number greater than zero.")
+        dec = Decimal(str(entry_price))
+    else:
+        raise ValueError("Entry price must be a finite number greater than zero.")
+    if not dec.is_finite() or dec <= 0:
+        raise ValueError("Entry price must be a finite number greater than zero.")
+    return dec
+
+
 def calculate_exit_prices(
     action: str,
-    entry_price: float,
+    entry_price: float | Decimal,
     grid_spacing_pips: float,
     instrument: InstrumentSpec = EURUSD_SPEC,
 ) -> dict:
-    """Calculate take-profit and stop-loss prices for a grid trade."""
+    """Calculate take-profit and stop-loss prices for a grid trade.
+
+    `entry_price` is the BID grid reference for the level. For spread-aware
+    broker positions, callers must pass `reference_entry_bid` (not rounded
+    execution fill). This preserves BID-based grid semantics and avoids spread
+    double-counting. Computed prices are intentionally normalized to the tick
+    grid using ROUND_HALF_UP.
+    """
 
     if action not in ("BUY", "SELL"):
         raise ValueError("Action must be BUY or SELL.")
 
-    if not math.isfinite(entry_price) or entry_price <= 0:
-        raise ValueError("Entry price must be a finite number greater than zero.")
+    entry_dec = _coerce_exit_reference_price(entry_price)
 
     if not math.isfinite(grid_spacing_pips) or grid_spacing_pips <= 0:
         raise ValueError("Grid spacing must be a finite number greater than zero.")
 
-    entry_dec = Decimal(str(entry_price))
     pips_dec = Decimal(str(grid_spacing_pips))
 
     with localcontext() as ctx:
@@ -42,15 +63,15 @@ def calculate_exit_prices(
             take_profit = entry_dec - spacing
             stop_loss = entry_dec + spacing
 
-    take_profit = normalize_price(take_profit, instrument)
-    stop_loss = normalize_price(stop_loss, instrument)
+    take_profit_dec = normalize_price_decimal(take_profit, instrument)
+    stop_loss_dec = normalize_price_decimal(stop_loss, instrument)
 
-    if take_profit <= 0 or stop_loss <= 0:
+    if take_profit_dec <= 0 or stop_loss_dec <= 0:
         raise ValueError("Exit prices must be greater than zero.")
 
     return {
-        "take_profit": take_profit,
-        "stop_loss": stop_loss,
+        "take_profit": float(take_profit_dec),
+        "stop_loss": float(stop_loss_dec),
     }
 
 def _validate_trigger_price(

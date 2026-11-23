@@ -11,9 +11,11 @@ from config.broker_spec import (
 )
 from config.settings import INITIAL_BALANCE
 from portfolio.account_manager import Position
+from config.spread import SpreadModel
 from risk.monetary import (
     MonetaryContext,
     QuantityMode,
+    calculate_spread_aware_trade_risk_money,
     calculate_trade_risk_money,
     validate_monetary_context,
 )
@@ -157,7 +159,12 @@ def calculate_broker_open_risk_money(
 ) -> Decimal:
     """Calculate combined planned monetary risk for broker-lot open positions.
 
-    Uses canonical Position.volume_lots and calculate_trade_risk_money().
+    Uses canonical Position.volume_lots. For positions carrying spread metadata
+    (reference_entry_bid + spread_at_entry), risk is computed via
+    calculate_spread_aware_trade_risk_money() using the position's own spread.
+    For positions without spread metadata, preserves the existing broker
+    open-risk calculation exactly.
+
     Rejects invalid/mixed/corrupted broker position state and missing stop-loss.
     """
     ctx = validate_monetary_context(ctx)
@@ -173,14 +180,28 @@ def calculate_broker_open_risk_money(
                 f"Position {position.position_id} has no recorded stop-loss."
             )
 
+        reference_entry_bid = getattr(position, "reference_entry_bid", None)
+        spread_at_entry = getattr(position, "spread_at_entry", None)
+        has_spread_metadata = reference_entry_bid is not None and spread_at_entry is not None
+
         # Broker sizing/execution uses canonical volume_lots exclusively. The
         # float quantity mirror is compatibility-only and must never drive risk.
-        total += calculate_trade_risk_money(
-            entry_price=position.entry_price,
-            stop_loss_price=position.stop_loss_price,
-            quantity=position.volume_lots,
-            ctx=ctx,
-        )
+        if has_spread_metadata:
+            total += calculate_spread_aware_trade_risk_money(
+                action=position.action,
+                entry_bid=reference_entry_bid,
+                stop_bid=position.stop_loss_price,
+                quantity=position.volume_lots,
+                ctx=ctx,
+                spread_model=SpreadModel(spread_at_entry),
+            )
+        else:
+            total += calculate_trade_risk_money(
+                entry_price=position.entry_price,
+                stop_loss_price=position.stop_loss_price,
+                quantity=position.volume_lots,
+                ctx=ctx,
+            )
     return total
 
 
@@ -201,6 +222,8 @@ def calculate_position_size_lots(
     starting_balance: float | Decimal = INITIAL_BALANCE,
     broker_spec: BrokerSymbolSpec | None = None,
     monetary_context: MonetaryContext | None = None,
+    action: str | None = None,
+    spread_model: SpreadModel | None = None,
 ) -> Decimal:
     """Calculate the maximum broker lot size allowed by risk budgets.
 
@@ -208,8 +231,10 @@ def calculate_position_size_lots(
     executable volume is available (including below-minimum result), returns
     Decimal("0"). Never rounds up.
 
-    This is a Stage 3.2b.2 broker-aware sizing path. It does not modify
-    legacy calculate_position_size behavior.
+    For no-spread behavior, this preserves the existing calculation exactly.
+    For spread-aware sizing, `entry_price` and `stop_loss_price` are interpreted
+    as BID reference prices and candidate risk uses
+    `calculate_spread_aware_trade_risk_money()`.
     """
     if monetary_context is None:
         if broker_spec is None:
@@ -234,6 +259,20 @@ def calculate_position_size_lots(
     daily_loss_dec = _to_money_decimal(daily_loss, "Daily loss")
     if daily_loss_dec < 0:
         raise ValueError("Daily loss cannot be negative.")
+
+    if (action is None) != (spread_model is None):
+        raise ValueError("action and spread_model must be supplied together for spread-aware sizing.")
+
+    spread_aware = spread_model is not None
+    action_norm = None
+    if spread_aware:
+        if not isinstance(spread_model, SpreadModel):
+            raise ValueError("spread_model must be a SpreadModel.")
+        if not isinstance(action, str):
+            raise ValueError("Action must be BUY or SELL.")
+        action_norm = action.upper()
+        if action_norm not in ("BUY", "SELL"):
+            raise ValueError("Action must be BUY or SELL.")
 
     stop_distance = abs(entry_dec - stop_dec)
     if stop_distance == 0:
@@ -276,7 +315,18 @@ def calculate_position_size_lots(
         if permitted_risk <= 0:
             return Decimal("0")
 
-        risk_per_lot = stop_distance * spec.contract_size
+        if spread_aware:
+            # Spread-aware sizing: risk per lot depends on effective side-aware prices.
+            risk_per_lot = calculate_spread_aware_trade_risk_money(
+                action=action_norm,
+                entry_bid=entry_dec,
+                stop_bid=stop_dec,
+                quantity=Decimal("1"),
+                ctx=monetary_context,
+                spread_model=spread_model,
+            )
+        else:
+            risk_per_lot = stop_distance * spec.contract_size
         if risk_per_lot <= 0:
             return Decimal("0")
 
@@ -311,12 +361,22 @@ def calculate_position_size_lots(
             candidate = floor_volume_to_step(candidate, spec)
             continue
 
-        trade_risk = calculate_trade_risk_money(
-            entry_price=entry_dec,
-            stop_loss_price=stop_dec,
-            quantity=candidate,
-            ctx=monetary_context,
-        )
+        if spread_aware:
+            trade_risk = calculate_spread_aware_trade_risk_money(
+                action=action_norm,
+                entry_bid=entry_dec,
+                stop_bid=stop_dec,
+                quantity=candidate,
+                ctx=monetary_context,
+                spread_model=spread_model,
+            )
+        else:
+            trade_risk = calculate_trade_risk_money(
+                entry_price=entry_dec,
+                stop_loss_price=stop_dec,
+                quantity=candidate,
+                ctx=monetary_context,
+            )
 
         if (
             trade_risk <= individual_risk_limit

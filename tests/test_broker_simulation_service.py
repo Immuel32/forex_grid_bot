@@ -642,3 +642,109 @@ def test_broker_simulation_run_local_broker_order_slice(tmp_path):
     assert len(second["broker_orders"]) == 1
     assert second["broker_orders"][0]["order_id"] != first["broker_orders"][0]["order_id"]
     assert simulated_broker_orders[-1] is second["broker_orders"][0]
+
+
+def test_broker_simulation_spread_aware_buy_tp_uses_bid_reference_not_float_entry(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+    from backtesting.backtest_engine import calculate_exit_prices
+
+    reference_bid = Decimal("1.07900")
+    spread = Decimal("0.00020")
+    canonical_ask = reference_bid + spread
+
+    captured = {}
+    real_calc = bss.calculate_exit_prices
+
+    def spy_calc_exit(action, entry_price, grid_spacing_pips, instrument=EURUSD_SPEC):
+        captured.setdefault("calls", []).append((action, entry_price, grid_spacing_pips))
+        return real_calc(action, entry_price, grid_spacing_pips, instrument)
+
+    monkeypatch.setattr(bss, "calculate_exit_prices", spy_calc_exit)
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0799, 1.0795],
+            "high": [1.0801, 1.0799, 1.0805],
+            "low": [1.0799, 1.0789, 1.0792],
+            "close": [1.0800, 1.0795, 1.0802],
+            "volume": [100, 120, 110],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path, spread=spread))
+    assert len(result["broker_orders"]) >= 1
+    buy_order = next(o for o in result["broker_orders"] if o["action"] == "BUY")
+    assert buy_order["status"] == "SIMULATED"
+    # TP derived from BID reference, not ASK execution fill.
+    expected_tp = calculate_exit_prices("BUY", reference_bid, 10, EURUSD_SPEC)["take_profit"]
+    wrong_tp = calculate_exit_prices("BUY", float(canonical_ask), 10, EURUSD_SPEC)["take_profit"]
+    assert expected_tp == 1.08
+    assert wrong_tp == 1.0802
+    assert any(c[0] == "BUY" and c[1] == reference_bid for c in captured["calls"])
+    assert all(not (c[0] == "BUY" and c[1] == float(canonical_ask)) for c in captured["calls"])
+    assert result["exits"][0]["reason"] == "TAKE_PROFIT"
+    assert Decimal(str(result["exits"][0]["exit_price"])) == Decimal("1.08")
+
+
+def test_broker_simulation_spread_aware_sell_tp_uses_bid_reference_not_float_entry(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+    from backtesting.backtest_engine import calculate_exit_prices
+
+    reference_bid = Decimal("1.08100")
+    spread = Decimal("0.00020")
+
+    captured = {}
+    real_calc = bss.calculate_exit_prices
+
+    def spy_calc_exit(action, entry_price, grid_spacing_pips, instrument=EURUSD_SPEC):
+        captured.setdefault("calls", []).append((action, entry_price, grid_spacing_pips))
+        return real_calc(action, entry_price, grid_spacing_pips, instrument)
+
+    monkeypatch.setattr(bss, "calculate_exit_prices", spy_calc_exit)
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0801, 1.0805],
+            "high": [1.0801, 1.0811, 1.0808],
+            "low": [1.0799, 1.0801, 1.0795],
+            "close": [1.0800, 1.0805, 1.0798],
+            "volume": [100, 120, 110],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path, spread=spread))
+    assert len(result["broker_orders"]) >= 1
+    sell_order = next(o for o in result["broker_orders"] if o["action"] == "SELL")
+    assert sell_order["status"] == "SIMULATED"
+    expected_tp = calculate_exit_prices("SELL", reference_bid, 10, EURUSD_SPEC)["take_profit"]
+    assert expected_tp == 1.08
+    assert any(c[0] == "SELL" and c[1] == reference_bid for c in captured["calls"])
+    assert result["exits"][0]["reason"] == "TAKE_PROFIT"
+    assert Decimal(str(result["exits"][0]["exit_price"])) == Decimal("1.08")
+
+
+def test_broker_simulation_legacy_no_spread_tp_uses_entry_price(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    captured = {}
+    real_calc = bss.calculate_exit_prices
+
+    def spy_calc_exit(action, entry_price, grid_spacing_pips, instrument=EURUSD_SPEC):
+        captured.setdefault("calls", []).append((action, entry_price))
+        return real_calc(action, entry_price, grid_spacing_pips, instrument)
+
+    monkeypatch.setattr(bss, "calculate_exit_prices", spy_calc_exit)
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.0800, 1.0799], "high": [1.0801, 1.0799], "low": [1.0799, 1.0789], "close": [1.0800, 1.0795], "volume": [100, 120],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path, spread=None))
+    assert result["broker_orders"][0]["status"] == "SIMULATED"
+    pos = result["account"].open_positions[0]
+    assert pos.reference_entry_bid is None
+    assert any(call[1] == pos.entry_price for call in captured["calls"])

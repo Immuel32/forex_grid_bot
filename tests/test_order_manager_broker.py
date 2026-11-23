@@ -1,5 +1,7 @@
 from decimal import Decimal
 
+from config.spread import SpreadModel
+
 import pytest
 
 from config.broker_spec import EURUSDm_EXNESS_STANDARD_SPEC
@@ -1028,8 +1030,8 @@ def test_auto_sizing_successful_buy_uses_sizer_and_same_canonical_volume(monkeyp
     assert pos.quantity_mode is QuantityMode.BROKER_LOTS_MT5
     assert account.next_position_id == snap['next_position_id'] + 1
     assert 'quantity' not in order
-    assert calls['kwargs']['entry_price'] == pytest.approx(1.08000)
-    assert calls['kwargs']['stop_loss_price'] == pytest.approx(1.07900)
+    assert calls['kwargs']['entry_price'] == Decimal("1.08000")
+    assert calls['kwargs']['stop_loss_price'] == Decimal("1.07900")
 
 
 def test_auto_sizing_successful_sell_uses_sizer_and_same_canonical_volume(monkeypatch):
@@ -1222,3 +1224,450 @@ def test_auto_sizing_risk_approved_volume_opens_position_and_records(monkeypatch
     assert order['volume_lots'] == Decimal('0.04')
     assert calls == {'sizer': 1, 'open': 1}
     assert account.open_positions[0].volume_lots == Decimal('0.04')
+
+
+# --- Stage 3.3.3b.3: spread-aware broker execution plumbing ---
+
+
+def test_spread_aware_buy_entry_fill_stop_occupancy_and_metadata():
+    account = create_account(10000.00)
+    spread = SpreadModel(Decimal("0.00020"))
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            action="BUY",
+            price=1.08000,
+            starting_balance=10000.00,
+            volume_lots=Decimal("0.01"),
+            spread_model=spread,
+        )
+    )
+    assert order["status"] == "SIMULATED"
+    assert order["price"] == pytest.approx(1.08020)  # ASK fill
+    assert order["stop_loss"] == pytest.approx(1.07900)  # BID trigger from reference BID
+    pos = account.open_positions[0]
+    assert pos.entry_price == pytest.approx(1.08020)
+    assert pos.reference_entry_bid == Decimal("1.08000")
+    assert pos.spread_at_entry == Decimal("0.00020")
+    assert pos.stop_loss_price == pytest.approx(1.07900)
+
+    # Occupancy uses BID reference, not ASK fill.
+    account2 = create_account(10000.00)
+    account2.open_positions.append(pos)
+    account2.next_position_id = 2
+    account2.quantity_mode = QuantityMode.BROKER_LOTS_MT5
+    dup = place_simulated_broker_order(
+        **base_kwargs(
+            account=account2,
+            action="BUY",
+            price=1.08000,
+            starting_balance=10000.00,
+            volume_lots=Decimal("0.01"),
+            spread_model=spread,
+        )
+    )
+    assert dup["status"] == "REJECTED"
+    assert dup["rejection_reason"] == "occupied_level"
+
+
+def test_spread_aware_sell_entry_fill_and_metadata():
+    account = create_account(10000.00)
+    spread = SpreadModel(Decimal("0.00030"))
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            action="SELL",
+            price=1.08000,
+            starting_balance=10000.00,
+            volume_lots=Decimal("0.02"),
+            spread_model=spread,
+        )
+    )
+    assert order["status"] == "SIMULATED"
+    assert order["price"] == pytest.approx(1.08000)
+    assert order["stop_loss"] == pytest.approx(1.08100)
+    pos = account.open_positions[0]
+    assert pos.entry_price == pytest.approx(1.08000)
+    assert pos.reference_entry_bid == Decimal("1.08000")
+    assert pos.spread_at_entry == Decimal("0.00030")
+
+
+def test_spread_aware_buy_off_tick_ask_rejected_no_mutation():
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    spread = SpreadModel(Decimal("0.000015"))  # 1.08000 + 0.000015 = 1.080015 off 5dp tick? 0.00001 tick OK; use 0.000005
+    spread = SpreadModel(Decimal("0.000005"))
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            action="BUY",
+            price=1.08000,
+            starting_balance=10000.00,
+            volume_lots=Decimal("0.01"),
+            spread_model=spread,
+        )
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "off_tick_execution_price"
+    assert_account_unchanged(account, snap)
+
+
+def test_spread_aware_sell_off_tick_effective_stop_rejected_no_mutation():
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    spread = SpreadModel(Decimal("0.000005"))  # stop 1.08100 + 0.000005 off-tick
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            action="SELL",
+            price=1.08000,
+            starting_balance=10000.00,
+            volume_lots=Decimal("0.01"),
+            spread_model=spread,
+        )
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "off_tick_execution_price"
+    assert_account_unchanged(account, snap)
+
+
+def test_no_spread_behavior_unchanged():
+    account = create_account(10000.00)
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, action="BUY", price=1.08000, starting_balance=10000.00, volume_lots=Decimal("0.01"), spread_model=None)
+    )
+    assert order["status"] == "SIMULATED"
+    pos = account.open_positions[0]
+    assert pos.reference_entry_bid is None
+    assert pos.spread_at_entry is None
+    assert pos.entry_price == pytest.approx(1.08000)
+
+
+def test_spread_aware_auto_sizing_buy_respects_per_trade_risk_limit():
+    import execution.order_manager as om_mod
+    from risk.monetary import calculate_spread_aware_trade_risk_money, MonetaryContext, QuantityMode
+    from risk.risk_manager import calculate_max_trade_risk
+
+    spread = SpreadModel(Decimal("0.00020"))
+    captured = {}
+
+    real_sizer = om_mod.calculate_position_size_lots
+    real_spread_risk = om_mod.calculate_spread_aware_trade_risk_money
+
+    def spy_sizer(*args, **kwargs):
+        captured['sizer_kwargs'] = kwargs
+        return real_sizer(*args, **kwargs)
+
+    def spy_spread_risk(*args, **kwargs):
+        captured.setdefault('risk_calls', []).append({'args': args, 'kwargs': kwargs})
+        return real_spread_risk(*args, **kwargs)
+
+    om_mod.calculate_position_size_lots = spy_sizer
+    om_mod.calculate_spread_aware_trade_risk_money = spy_spread_risk
+
+    account = create_account(10000.00)
+    try:
+        order = place_simulated_broker_order(
+            **base_kwargs(
+                account=account,
+                action="BUY",
+                price=1.08000,
+                starting_balance=10000.00,
+                volume_lots=None,
+                spread_model=spread,
+            )
+        )
+    finally:
+        om_mod.calculate_position_size_lots = real_sizer
+        om_mod.calculate_spread_aware_trade_risk_money = real_spread_risk
+
+    assert order["status"] == "SIMULATED", order
+    pos = account.open_positions[0]
+    assert order["price"] == pytest.approx(1.08020)
+    assert pos.entry_price == pytest.approx(1.08020)
+    assert pos.reference_entry_bid == Decimal("1.08000")
+    assert pos.spread_at_entry == Decimal("0.00020")
+    assert pos.stop_loss_price == pytest.approx(1.07900)
+
+    assert captured['sizer_kwargs']['action'] == 'BUY'
+    assert captured['sizer_kwargs']['spread_model'] == spread
+    assert captured['sizer_kwargs']['entry_price'] == Decimal("1.08000")
+    assert captured['sizer_kwargs']['stop_loss_price'] == Decimal("1.07900")
+
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=EURUSDm_EXNESS_STANDARD_SPEC)
+    risk = calculate_spread_aware_trade_risk_money(
+        action="BUY",
+        entry_bid=Decimal("1.08000"),
+        stop_bid=Decimal("1.07900"),
+        quantity=pos.volume_lots,
+        ctx=ctx,
+        spread_model=spread,
+    )
+    assert risk <= Decimal(str(calculate_max_trade_risk(10000.00)))
+
+    approval_calls = [c for c in captured['risk_calls'] if c['kwargs'].get('quantity') == pos.volume_lots]
+    assert approval_calls, "Expected spread-aware proposed-risk approval call with final volume"
+    approval = approval_calls[-1]['kwargs']
+    assert approval['action'] == 'BUY'
+    assert approval['entry_bid'] == Decimal("1.08000")
+    assert approval['stop_bid'] == Decimal("1.07900")
+    assert approval['quantity'] == pos.volume_lots
+    assert approval['ctx'].mode == QuantityMode.BROKER_LOTS_MT5
+    assert approval['ctx'].broker_spec == EURUSDm_EXNESS_STANDARD_SPEC
+    assert approval['spread_model'] == spread
+
+
+def test_spread_aware_auto_sizing_sell_respects_per_trade_risk_limit():
+    import execution.order_manager as om_mod
+    from risk.monetary import calculate_spread_aware_trade_risk_money, MonetaryContext, QuantityMode
+    from risk.risk_manager import calculate_max_trade_risk
+
+    spread = SpreadModel(Decimal("0.00030"))
+    captured = {}
+
+    real_sizer = om_mod.calculate_position_size_lots
+    real_spread_risk = om_mod.calculate_spread_aware_trade_risk_money
+
+    def spy_sizer(*args, **kwargs):
+        captured['sizer_kwargs'] = kwargs
+        return real_sizer(*args, **kwargs)
+
+    def spy_spread_risk(*args, **kwargs):
+        captured.setdefault('risk_calls', []).append({'args': args, 'kwargs': kwargs})
+        return real_spread_risk(*args, **kwargs)
+
+    om_mod.calculate_position_size_lots = spy_sizer
+    om_mod.calculate_spread_aware_trade_risk_money = spy_spread_risk
+
+    account = create_account(10000.00)
+    try:
+        order = place_simulated_broker_order(
+            **base_kwargs(
+                account=account,
+                action="SELL",
+                price=1.08000,
+                starting_balance=10000.00,
+                volume_lots=None,
+                spread_model=spread,
+            )
+        )
+    finally:
+        om_mod.calculate_position_size_lots = real_sizer
+        om_mod.calculate_spread_aware_trade_risk_money = real_spread_risk
+
+    assert order["status"] == "SIMULATED", order
+    pos = account.open_positions[0]
+    assert order["price"] == pytest.approx(1.08000)
+    assert pos.entry_price == pytest.approx(1.08000)
+    assert pos.reference_entry_bid == Decimal("1.08000")
+    assert pos.spread_at_entry == Decimal("0.00030")
+    assert pos.stop_loss_price == pytest.approx(1.08100)
+
+    assert captured['sizer_kwargs']['action'] == 'SELL'
+    assert captured['sizer_kwargs']['spread_model'] == spread
+    assert captured['sizer_kwargs']['entry_price'] == Decimal("1.08000")
+    assert captured['sizer_kwargs']['stop_loss_price'] == Decimal("1.08100")
+
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=EURUSDm_EXNESS_STANDARD_SPEC)
+    risk = calculate_spread_aware_trade_risk_money(
+        action="SELL",
+        entry_bid=Decimal("1.08000"),
+        stop_bid=Decimal("1.08100"),
+        quantity=pos.volume_lots,
+        ctx=ctx,
+        spread_model=spread,
+    )
+    assert risk <= Decimal(str(calculate_max_trade_risk(10000.00)))
+
+    approval_calls = [c for c in captured['risk_calls'] if c['kwargs'].get('quantity') == pos.volume_lots]
+    assert approval_calls, "Expected spread-aware proposed-risk approval call with final volume"
+    approval = approval_calls[-1]['kwargs']
+    assert approval['action'] == 'SELL'
+    assert approval['entry_bid'] == Decimal("1.08000")
+    assert approval['stop_bid'] == Decimal("1.08100")
+    assert approval['quantity'] == pos.volume_lots
+    assert approval['ctx'].mode == QuantityMode.BROKER_LOTS_MT5
+    assert approval['ctx'].broker_spec == EURUSDm_EXNESS_STANDARD_SPEC
+    assert approval['spread_model'] == spread
+
+
+def test_spread_aware_sell_occupancy_uses_reference_bid_and_no_spread_unchanged():
+    spread = SpreadModel(Decimal("0.00030"))
+    # Spread-aware SELL: reference BID same as fill; occupancy should block same BID.
+    account = create_account(10000.00)
+    first = place_simulated_broker_order(
+        **base_kwargs(account=account, action="SELL", price=1.08000, starting_balance=10000.00, volume_lots=Decimal("0.01"), spread_model=spread)
+    )
+    assert first["status"] == "SIMULATED"
+    dup = place_simulated_broker_order(
+        **base_kwargs(account=account, action="SELL", price=1.08000, starting_balance=10000.00, volume_lots=Decimal("0.01"), spread_model=spread)
+    )
+    assert dup["status"] == "REJECTED"
+    assert dup["rejection_reason"] == "occupied_level"
+
+    # No-spread occupancy unchanged.
+    account2 = create_account(10000.00)
+    n1 = place_simulated_broker_order(
+        **base_kwargs(account=account2, action="BUY", price=1.08000, starting_balance=10000.00, volume_lots=Decimal("0.01"), spread_model=None)
+    )
+    assert n1["status"] == "SIMULATED"
+    n2 = place_simulated_broker_order(
+        **base_kwargs(account=account2, action="BUY", price=1.08000, starting_balance=10000.00, volume_lots=Decimal("0.01"), spread_model=None)
+    )
+    assert n2["status"] == "REJECTED"
+    assert n2["rejection_reason"] == "occupied_level"
+
+
+def test_invalid_spread_model_type_rejected_before_mutation():
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, starting_balance=10000.00, volume_lots=Decimal("0.01"), spread_model="0.0002")
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "invalid_spread_model"
+    assert_account_unchanged(account, snap)
+
+
+def test_invalid_spread_model_contents_rejected_before_mutation():
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    # Bypass frozen dataclass init to create invalid content; order manager must reject.
+    bad = SpreadModel.__new__(SpreadModel)
+    object.__setattr__(bad, "spread", "bad")
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, starting_balance=10000.00, volume_lots=Decimal("0.01"), spread_model=bad)
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "invalid_spread_model"
+    assert_account_unchanged(account, snap)
+
+
+def test_defensive_consistency_rejects_inconsistent_buy_execution_fill_without_mutation():
+    from config.spread import SpreadModel
+    import execution.order_manager as om_mod
+
+    class InconsistentBuySpread(SpreadModel):
+        def __init__(self):
+            object.__setattr__(self, "spread", Decimal("0.00020"))
+            object.__setattr__(self, "_calls", 0)
+
+        def bid_to_ask(self, bid):
+            object.__setattr__(self, "_calls", self._calls + 1)
+            # First call used for execution derivation; second for consistency check.
+            if self._calls == 2:
+                return Decimal(str(bid)) + self.spread + Decimal("0.00001")
+            return Decimal(str(bid)) + self.spread
+
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    opened = {"count": 0}
+    real_open = om_mod.open_broker_position
+
+    def spy_open(*args, **kwargs):
+        opened["count"] += 1
+        return real_open(*args, **kwargs)
+
+    om_mod.open_broker_position = spy_open
+    try:
+        order = place_simulated_broker_order(
+            **base_kwargs(
+                account=account,
+                action="BUY",
+                price=1.08000,
+                starting_balance=10000.00,
+                volume_lots=Decimal("0.01"),
+                spread_model=InconsistentBuySpread(),
+            )
+        )
+    finally:
+        om_mod.open_broker_position = real_open
+
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "invalid_execution_price"
+    assert opened["count"] == 0
+    assert_account_unchanged(account, snap)
+    assert order in om_mod.simulated_broker_orders
+
+
+def test_defensive_consistency_rejects_inconsistent_sell_execution_fill_without_mutation():
+    import execution.order_manager as om_mod
+
+    class InconsistentSellSpread(SpreadModel):
+        def __init__(self):
+            object.__setattr__(self, "spread", Decimal("0.00020"))
+
+        def bid_to_ask(self, bid):
+            # Keep ASK tick-valid for effective stop checks.
+            return Decimal(str(bid)) + self.spread
+
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    opened = {"count": 0}
+    real_open = om_mod.open_broker_position
+    real_norm = om_mod._normalize_price_to_tick_decimal
+
+    norm_calls = {"n": 0}
+
+    def fake_norm(price, instrument):
+        norm_calls["n"] += 1
+        v = real_norm(price, instrument)
+        if norm_calls["n"] == 1:
+            # Defensive consistency branch is: if execution_price_dec != expected_entry: reject.
+            # Make this reference object compare unequal only at that check.
+            class FlipEqDecimal(Decimal):
+                def __eq__(inner_self, other):
+                    import inspect
+                    for frame in inspect.stack()[1:6]:
+                        if frame.function == "place_simulated_broker_order":
+                            src = "".join(frame.code_context or [])
+                            if "execution_price_dec != expected_entry" in src:
+                                return False
+                    return Decimal.__eq__(inner_self, other)
+
+                def __ne__(inner_self, other):
+                    eq = inner_self.__eq__(other)
+                    return NotImplemented if eq is NotImplemented else not eq
+
+            return FlipEqDecimal(str(v))
+        return v
+
+    real_is_tick = om_mod.is_price_on_tick
+
+    def fake_is_tick(price, instrument):
+        return real_is_tick(price, instrument)
+
+    def spy_open(*args, **kwargs):
+        opened["count"] += 1
+        return real_open(*args, **kwargs)
+
+    def capturing_norm(price, instrument):
+        v = fake_norm(price, instrument)
+        if norm_calls["n"] == 1:
+            norm_calls["ref"] = v
+        return v
+
+    om_mod._normalize_price_to_tick_decimal = capturing_norm
+    om_mod.is_price_on_tick = fake_is_tick
+    om_mod.open_broker_position = spy_open
+    try:
+        order = place_simulated_broker_order(
+            **base_kwargs(
+                account=account,
+                action="SELL",
+                price=1.08000,
+                starting_balance=10000.00,
+                volume_lots=Decimal("0.01"),
+                spread_model=InconsistentSellSpread(),
+            )
+        )
+    finally:
+        om_mod._normalize_price_to_tick_decimal = real_norm
+        om_mod.is_price_on_tick = real_is_tick
+        om_mod.open_broker_position = real_open
+
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "invalid_execution_price"
+    assert opened["count"] == 0
+    assert_account_unchanged(account, snap)
+    assert order in om_mod.simulated_broker_orders

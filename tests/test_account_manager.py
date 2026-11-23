@@ -16,7 +16,12 @@ from portfolio.account_manager import (
     open_broker_position,
     open_position,
 )
-from risk.monetary import MonetaryContext
+from config.spread import SpreadModel
+from risk.monetary import (
+    MonetaryContext,
+    calculate_pnl_money,
+    calculate_spread_aware_pnl_money,
+)
 
 
 def test_create_account():
@@ -875,6 +880,8 @@ def test_calculate_broker_position_pnl_money_uses_canonical_volume_lots():
 
 def test_calculate_broker_position_pnl_money_rejects_legacy_position():
     pos = Position(position_id=1, action="BUY", entry_price=1.08000, quantity=1000, stop_loss_price=1.07900)
+    assert pos.reference_entry_bid is None
+    assert pos.spread_at_entry is None
     with pytest.raises(ValueError, match="BROKER_LOTS_MT5 position"):
         calculate_broker_position_pnl_money(pos, 1.08100, BROKER_CTX)
 
@@ -1109,6 +1116,327 @@ def test_account_boundaries_reject_invalid_open_positions_container_and_non_posi
         validate_account_quantity_mode(account)
     with pytest.raises(ValueError):
         calculate_unrealized_pnl(account, 1.08010)
+
+
+def make_spec(**overrides):
+    from config.broker_spec import BrokerSymbolSpec
+    data = {
+        "symbol": "TESTPAIR",
+        "contract_size": Decimal("100000"),
+        "volume_min": Decimal("0.01"),
+        "volume_max": Decimal("200.00"),
+        "volume_step": Decimal("0.01"),
+        "base_currency": "AAA",
+        "quote_currency": "USD",
+        "profit_currency": "USD",
+    }
+    data.update(overrides)
+    return BrokerSymbolSpec(**data)
+
+
+def test_broker_open_risk_aggregation_uses_spread_metadata_when_present():
+    from risk.position_sizer import calculate_broker_open_risk_money
+
+    spec = make_spec()
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
+    pos = Position(
+        position_id=1,
+        action="BUY",
+        entry_price=1.10020,  # ASK fill
+        stop_loss_price=1.09900,  # BID stop
+        quantity=0.01,
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+        volume_lots=Decimal("0.01"),
+        reference_entry_bid=Decimal("1.10000"),
+        spread_at_entry=Decimal("0.00020"),
+    )
+    assert calculate_broker_open_risk_money([pos], ctx) == Decimal("1.20")
+
+
+def test_broker_open_risk_aggregation_mixed_positions_account_integration():
+    from risk.position_sizer import calculate_broker_open_risk_money
+    from portfolio.account_manager import validate_account_quantity_mode
+
+    spec = make_spec()
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
+    with_meta = Position(
+        position_id=1,
+        action="SELL",
+        entry_price=1.10000,
+        stop_loss_price=1.10100,
+        quantity=0.01,
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+        volume_lots=Decimal("0.01"),
+        reference_entry_bid=Decimal("1.10000"),
+        spread_at_entry=Decimal("0.00030"),
+    )  # (1.10130-1.10000)*0.01*100000 = 1.30
+    no_meta = Position(
+        position_id=2,
+        action="BUY",
+        entry_price=1.20000,
+        stop_loss_price=1.19900,
+        quantity=0.01,
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+        volume_lots=Decimal("0.01"),
+    )  # 1.00
+    account = Account(quantity_mode=QuantityMode.BROKER_LOTS_MT5)
+    account.open_positions.extend([with_meta, no_meta])
+    validate_account_quantity_mode(account)
+    assert calculate_broker_open_risk_money(account.open_positions, ctx) == Decimal("2.30")
+
+
+def test_open_broker_position_accepts_spread_metadata_and_preserves_entry_fill():
+    account = create_account(1000.00)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08020,  # actual ASK fill
+        volume_lots=Decimal("0.01"),
+        stop_loss_price=1.07900,  # BID reference stop
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        reference_entry_bid=Decimal("1.08000"),
+        spread_at_entry=Decimal("0.00020"),
+    )
+    assert pos.entry_price == 1.08020
+    assert pos.stop_loss_price == 1.07900
+    assert pos.reference_entry_bid == Decimal("1.08000")
+    assert pos.spread_at_entry == Decimal("0.00020")
+    assert account.quantity_mode is QuantityMode.BROKER_LOTS_MT5
+
+
+def test_open_broker_position_rejects_partial_spread_metadata_without_mutation():
+    account = create_account(1000.00)
+    snap = {"balance": account.balance, "next_position_id": account.next_position_id, "quantity_mode": account.quantity_mode, "open_positions": list(account.open_positions), "closed_positions": list(account.closed_positions)}
+    with pytest.raises(ValueError, match="both be present or both be absent"):
+        open_broker_position(
+            account, "BUY", 1.08020, Decimal("0.01"), 1.07900, EURUSDm_EXNESS_STANDARD_SPEC,
+            reference_entry_bid=Decimal("1.08000"), spread_at_entry=None,
+        )
+    assert account.balance == snap["balance"] and account.next_position_id == snap["next_position_id"] and account.quantity_mode == snap["quantity_mode"] and account.open_positions == snap["open_positions"] and account.closed_positions == snap["closed_positions"]
+
+
+def test_open_broker_position_rejects_invalid_spread_metadata_without_mutation():
+    account = create_account(1000.00)
+    snap = {"balance": account.balance, "next_position_id": account.next_position_id, "quantity_mode": account.quantity_mode, "open_positions": list(account.open_positions), "closed_positions": list(account.closed_positions)}
+    with pytest.raises(ValueError):
+        open_broker_position(
+            account, "BUY", 1.08020, Decimal("0.01"), 1.07900, EURUSDm_EXNESS_STANDARD_SPEC,
+            reference_entry_bid=Decimal("0"), spread_at_entry=Decimal("0.00020"),
+        )
+    assert account.balance == snap["balance"] and account.next_position_id == snap["next_position_id"] and account.quantity_mode == snap["quantity_mode"] and account.open_positions == snap["open_positions"] and account.closed_positions == snap["closed_positions"]
+
+
+def test_open_broker_position_rejects_inconsistent_spread_aware_buy_fill_without_mutation():
+    account = create_account(1000.00)
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="Spread-aware broker position entry_price is inconsistent"):
+        open_broker_position(
+            account,
+            "BUY",
+            1.08021,  # inconsistent with 1.08000 + 0.00020
+            Decimal("0.01"),
+            1.07900,
+            EURUSDm_EXNESS_STANDARD_SPEC,
+            reference_entry_bid=Decimal("1.08000"),
+            spread_at_entry=Decimal("0.00020"),
+        )
+    assert snapshot_account(account) == snap
+
+
+def test_open_broker_position_rejects_inconsistent_spread_aware_sell_fill_without_mutation():
+    account = create_account(1000.00)
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="Spread-aware broker position entry_price is inconsistent"):
+        open_broker_position(
+            account,
+            "SELL",
+            1.08001,  # SELL spread-aware fill must equal reference BID
+            Decimal("0.01"),
+            1.08100,
+            EURUSDm_EXNESS_STANDARD_SPEC,
+            reference_entry_bid=Decimal("1.08000"),
+            spread_at_entry=Decimal("0.00020"),
+        )
+    assert snapshot_account(account) == snap
+
+
+def test_open_broker_position_spread_aware_buy_stop_validated_against_reference_bid():
+    account = create_account(1000.00)
+    # stop below ASK fill but above BID reference would be invalid for spread-aware BUY stop trigger semantics
+    with pytest.raises(ValueError, match="BUY stop-loss must be below the entry price"):
+        open_broker_position(
+            account, "BUY", 1.08020, Decimal("0.01"), 1.08010, EURUSDm_EXNESS_STANDARD_SPEC,
+            reference_entry_bid=Decimal("1.08000"), spread_at_entry=Decimal("0.00020"),
+        )
+    assert account.open_positions == []
+
+
+def test_open_broker_position_spread_aware_accepts_canonical_decimal_float_precision_boundary():
+    # Stage 3.3.4 regression (Finding 1): valid Decimal ASK can lose precision
+    # when represented as float. The account boundary must preserve deterministic
+    # exact Decimal consistency without approximate float tolerance.
+    reference_bid = Decimal("1.0800000000000001")
+    spread_at_entry = Decimal("0.00020")
+    expected_ask = reference_bid + spread_at_entry
+    float_ask = float(expected_ask)
+    assert Decimal(str(float_ask)) != expected_ask
+
+    account = create_account(1000.00)
+    pos = open_broker_position(
+        account,
+        "BUY",
+        expected_ask,  # additive canonical Decimal path
+        Decimal("0.01"),
+        1.0799,
+        EURUSDm_EXNESS_STANDARD_SPEC,
+        reference_entry_bid=reference_bid,
+        spread_at_entry=spread_at_entry,
+    )
+    # Position storage remains float for compatibility; canonical contract is
+    # preserved via spread metadata and exact Decimal consistency at boundary.
+    assert pos.entry_price == pytest.approx(float(expected_ask))
+    assert pos.reference_entry_bid == reference_bid
+    assert pos.spread_at_entry == spread_at_entry
+    assert Decimal(str(pos.reference_entry_bid)) + pos.spread_at_entry == expected_ask
+    assert len(account.open_positions) == 1
+
+    # Genuinely inconsistent entry price must be rejected with no mutation.
+    account2 = create_account(1000.00)
+    snap = snapshot_account(account2)
+    with pytest.raises(ValueError, match="Spread-aware broker position entry_price is inconsistent"):
+        open_broker_position(
+            account2,
+            "BUY",
+            expected_ask + Decimal("0.00001"),
+            Decimal("0.01"),
+            1.0799,
+            EURUSDm_EXNESS_STANDARD_SPEC,
+            reference_entry_bid=reference_bid,
+            spread_at_entry=spread_at_entry,
+        )
+    assert snapshot_account(account2) == snap
+
+    # Control: the same float-representation boundary remains valid when the
+    # spread-aware stop trigger is compared against the Decimal BID reference.
+    account3 = create_account(1000.00)
+    pos3 = open_broker_position(
+        account3,
+        "BUY",
+        expected_ask,
+        Decimal("0.01"),
+        1.08,  # below Decimal reference BID, even though float(reference_bid)==1.08
+        EURUSDm_EXNESS_STANDARD_SPEC,
+        reference_entry_bid=reference_bid,
+        spread_at_entry=spread_at_entry,
+    )
+    assert pos3.stop_loss_price == 1.08
+    assert pos3.reference_entry_bid == reference_bid
+
+
+def test_spread_aware_broker_monetary_precision_boundary_buy_downstream_paths():
+    # B1/B2 regression: rounded Position.entry_price must not be used for
+    # spread-aware broker monetary P&L when canonical metadata is present.
+    reference_bid = Decimal("1.0800000000000001")
+    spread_at_entry = Decimal("0.00020")
+    expected_ask = reference_bid + spread_at_entry
+    assert Decimal(str(float(expected_ask))) != expected_ask
+
+    exit_bid = Decimal("1.08100")
+    ctx = BROKER_CTX
+    spread_model = SpreadModel(spread_at_entry)
+    expected_pnl = calculate_spread_aware_pnl_money(
+        "BUY", reference_bid, exit_bid, Decimal("0.01"), ctx, spread_model
+    )
+    # (1.08100 - 1.0802000000000001) * 0.01 * 100000 = 0.799999999999900000
+    assert expected_pnl == Decimal("0.799999999999900000")
+
+    account = create_account(10000.00)
+    pos = open_broker_position(
+        account,
+        "BUY",
+        expected_ask,
+        Decimal("0.01"),
+        1.0799,
+        EURUSDm_EXNESS_STANDARD_SPEC,
+        reference_entry_bid=reference_bid,
+        spread_at_entry=spread_at_entry,
+    )
+
+    pos_pnl = calculate_broker_position_pnl_money(pos, exit_bid, ctx)
+    pos_unreal = calculate_broker_position_unrealized_pnl_money(pos, exit_bid, ctx)
+    acc_unreal = calculate_broker_unrealized_pnl_money(account, exit_bid, ctx)
+    equity = calculate_broker_equity_money(account, exit_bid, ctx)
+    assert pos_pnl == expected_pnl
+    assert pos_unreal == expected_pnl
+    assert acc_unreal == expected_pnl
+    assert equity == Decimal("10000.00") + expected_pnl
+
+    close_pnl = close_broker_position(account, pos.position_id, exit_bid, ctx)
+    assert close_pnl == expected_pnl
+    # Account balance is float storage; monetary P&L correctness is exact via Decimal P&L.
+    assert account.balance == float(Decimal("10000.00") + expected_pnl)
+    assert account.open_positions == []
+    assert account.quantity_mode is QuantityMode.BROKER_LOTS_MT5
+    assert account.closed_positions[0]["pnl_money"] == expected_pnl
+
+
+def test_spread_aware_broker_monetary_precision_boundary_sell_downstream_paths():
+    # SELL spread-aware: effective entry=entry_bid, effective exit=bid_to_ask(exit_bid).
+    reference_bid = Decimal("1.0800000000000001")
+    spread_at_entry = Decimal("0.00020")
+    assert Decimal(str(float(reference_bid))) != reference_bid
+
+    exit_bid = Decimal("1.07900")
+    ctx = BROKER_CTX
+    spread_model = SpreadModel(spread_at_entry)
+    expected_pnl = calculate_spread_aware_pnl_money(
+        "SELL", reference_bid, exit_bid, Decimal("0.01"), ctx, spread_model
+    )
+    # effective exit ask = 1.07920; pnl = (1.0800000000000001 - 1.07920)*0.01*100000
+    assert expected_pnl == Decimal("0.800000000000100000")
+
+    account = create_account(10000.00)
+    pos = open_broker_position(
+        account,
+        "SELL",
+        reference_bid,  # canonical SELL spread-aware fill is reference BID
+        Decimal("0.01"),
+        1.0810,
+        EURUSDm_EXNESS_STANDARD_SPEC,
+        reference_entry_bid=reference_bid,
+        spread_at_entry=spread_at_entry,
+    )
+
+    pos_pnl = calculate_broker_position_pnl_money(pos, exit_bid, ctx)
+    pos_unreal = calculate_broker_position_unrealized_pnl_money(pos, exit_bid, ctx)
+    acc_unreal = calculate_broker_unrealized_pnl_money(account, exit_bid, ctx)
+    equity = calculate_broker_equity_money(account, exit_bid, ctx)
+    assert pos_pnl == expected_pnl
+    assert pos_unreal == expected_pnl
+    assert acc_unreal == expected_pnl
+    assert equity == Decimal("10000.00") + expected_pnl
+
+    close_pnl = close_broker_position(account, pos.position_id, exit_bid, ctx)
+    assert close_pnl == expected_pnl
+    assert account.balance == float(Decimal("10000.00") + expected_pnl)
+    assert account.closed_positions[0]["pnl_money"] == expected_pnl
+
+
+def test_no_spread_metadata_broker_monetary_uses_existing_entry_price_path():
+    account = create_account(10000.00)
+    pos = open_broker_position(
+        account,
+        "BUY",
+        1.08000,
+        Decimal("0.01"),
+        1.07900,
+        EURUSDm_EXNESS_STANDARD_SPEC,
+    )
+    ctx = BROKER_CTX
+    expected = calculate_pnl_money("BUY", 1.08000, 1.08100, Decimal("0.01"), ctx)
+    assert calculate_broker_position_pnl_money(pos, 1.08100, ctx) == expected
+    assert calculate_broker_unrealized_pnl_money(account, 1.08100, ctx) == expected
+    assert calculate_broker_equity_money(account, 1.08100, ctx) == Decimal("10000.0") + expected
 
 
 # --- Stage 3.2b.3a: broker-aware account opening primitive ---
@@ -1439,3 +1767,234 @@ def test_broker_equity_money_empty_account_and_invalid_inputs():
     account.balance = float("nan")
     with pytest.raises(ValueError, match="Account balance must be a finite number"):
         calculate_broker_equity_money(account, 1.08000, BROKER_CTX)
+
+
+# --- Stage 3.3.3b.1: additive spread metadata on Position ---
+
+
+def test_broker_position_with_valid_spread_metadata():
+    pos = Position(
+        position_id=1,
+        action="BUY",
+        entry_price=1.08020,
+        quantity=0.01,
+        stop_loss_price=1.07900,
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+        volume_lots=Decimal("0.01"),
+        reference_entry_bid=Decimal("1.08000"),
+        spread_at_entry=Decimal("0.00020"),
+    )
+    assert pos.reference_entry_bid == Decimal("1.08000")
+    assert pos.spread_at_entry == Decimal("0.00020")
+    assert pos.entry_price == 1.08020
+    assert pos.stop_loss_price == 1.07900
+
+
+def test_broker_position_with_both_spread_metadata_absent():
+    pos = Position(
+        position_id=1,
+        action="SELL",
+        entry_price=1.08000,
+        quantity=0.01,
+        stop_loss_price=1.08100,
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+        volume_lots=Decimal("0.01"),
+    )
+    assert pos.reference_entry_bid is None
+    assert pos.spread_at_entry is None
+
+
+def test_legacy_position_with_spread_metadata_rejected():
+    with pytest.raises(ValueError, match="Legacy positions must not include spread metadata"):
+        Position(
+            position_id=1,
+            action="BUY",
+            entry_price=1.08000,
+            quantity=1000,
+            stop_loss_price=1.07900,
+            quantity_mode=QuantityMode.LEGACY_BASE_UNITS,
+            volume_lots=None,
+            reference_entry_bid=Decimal("1.08000"),
+            spread_at_entry=Decimal("0.00020"),
+        )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"reference_entry_bid": Decimal("1.08000"), "spread_at_entry": None},
+        {"reference_entry_bid": None, "spread_at_entry": Decimal("0.00020")},
+    ],
+)
+def test_partial_spread_metadata_rejected(kwargs):
+    base = dict(
+        position_id=1,
+        action="BUY",
+        entry_price=1.08020,
+        quantity=0.01,
+        stop_loss_price=1.07900,
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+        volume_lots=Decimal("0.01"),
+    )
+    base.update(kwargs)
+    with pytest.raises(ValueError, match="both be present or both be absent"):
+        Position(**base)
+
+
+@pytest.mark.parametrize("bad_ref", [Decimal("0"), Decimal("-1"), 0, -1.0, 0.0])
+def test_non_positive_reference_bid_rejected(bad_ref):
+    with pytest.raises(ValueError, match="reference_entry_bid"):
+        Position(
+            position_id=1,
+            action="BUY",
+            entry_price=1.08020,
+            quantity=0.01,
+            stop_loss_price=1.07900,
+            quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+            volume_lots=Decimal("0.01"),
+            reference_entry_bid=bad_ref,
+            spread_at_entry=Decimal("0.00020"),
+        )
+
+
+@pytest.mark.parametrize("bad_spread", [Decimal("-0.00001"), -0.00001, -1])
+def test_negative_spread_rejected(bad_spread):
+    with pytest.raises(ValueError, match="spread_at_entry"):
+        Position(
+            position_id=1,
+            action="BUY",
+            entry_price=1.08020,
+            quantity=0.01,
+            stop_loss_price=1.07900,
+            quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+            volume_lots=Decimal("0.01"),
+            reference_entry_bid=Decimal("1.08000"),
+            spread_at_entry=bad_spread,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [float("nan"), float("inf"), float("-inf"), Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")],
+)
+def test_spread_metadata_nan_infinity_rejected(bad_value):
+    with pytest.raises(ValueError):
+        Position(
+            position_id=1,
+            action="BUY",
+            entry_price=1.08020,
+            quantity=0.01,
+            stop_loss_price=1.07900,
+            quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+            volume_lots=Decimal("0.01"),
+            reference_entry_bid=bad_value,
+            spread_at_entry=Decimal("0.00020"),
+        )
+    with pytest.raises(ValueError):
+        Position(
+            position_id=1,
+            action="BUY",
+            entry_price=1.08020,
+            quantity=0.01,
+            stop_loss_price=1.07900,
+            quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+            volume_lots=Decimal("0.01"),
+            reference_entry_bid=Decimal("1.08000"),
+            spread_at_entry=bad_value,
+        )
+
+
+@pytest.mark.parametrize("bad_ref", [True, False, "1.08000", [], {}])
+def test_boolean_or_unsupported_reference_bid_rejected(bad_ref):
+    with pytest.raises(ValueError, match="reference_entry_bid"):
+        Position(
+            position_id=1,
+            action="BUY",
+            entry_price=1.08020,
+            quantity=0.01,
+            stop_loss_price=1.07900,
+            quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+            volume_lots=Decimal("0.01"),
+            reference_entry_bid=bad_ref,
+            spread_at_entry=Decimal("0.00020"),
+        )
+
+
+@pytest.mark.parametrize("bad_spread", [True, False, "0.00020", [], {}])
+def test_boolean_or_unsupported_spread_rejected(bad_spread):
+    with pytest.raises(ValueError, match="spread_at_entry"):
+        Position(
+            position_id=1,
+            action="BUY",
+            entry_price=1.08020,
+            quantity=0.01,
+            stop_loss_price=1.07900,
+            quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+            volume_lots=Decimal("0.01"),
+            reference_entry_bid=Decimal("1.08000"),
+            spread_at_entry=bad_spread,
+        )
+
+
+def test_zero_spread_accepted_for_broker_metadata():
+    pos = Position(
+        position_id=1,
+        action="SELL",
+        entry_price=1.08000,
+        quantity=0.01,
+        stop_loss_price=1.08100,
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+        volume_lots=Decimal("0.01"),
+        reference_entry_bid=Decimal("1.08000"),
+        spread_at_entry=Decimal("0"),
+    )
+    assert pos.spread_at_entry == Decimal("0")
+
+
+def test_spread_metadata_immutable_after_construction():
+    pos = Position(
+        position_id=1,
+        action="BUY",
+        entry_price=1.08020,
+        quantity=0.01,
+        stop_loss_price=1.07900,
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+        volume_lots=Decimal("0.01"),
+        reference_entry_bid=Decimal("1.08000"),
+        spread_at_entry=Decimal("0.00020"),
+    )
+    with pytest.raises(AttributeError, match="reference_entry_bid is immutable"):
+        pos.reference_entry_bid = Decimal("1.08010")
+    with pytest.raises(AttributeError, match="spread_at_entry is immutable"):
+        pos.spread_at_entry = Decimal("0.00030")
+
+
+def test_corrupted_spread_metadata_detected_by_account_validation():
+    account, pos = broker_account_with_position()
+    object.__setattr__(pos, "reference_entry_bid", Decimal("1.08000"))
+    object.__setattr__(pos, "spread_at_entry", None)
+    with pytest.raises(ValueError, match="both be present or both be absent|spread metadata"):
+        validate_account_quantity_mode(account)
+
+    account2, pos2 = broker_account_with_position()
+    object.__setattr__(pos2, "reference_entry_bid", Decimal("1.08000"))
+    object.__setattr__(pos2, "spread_at_entry", Decimal("0.00020"))
+    object.__setattr__(pos2, "reference_entry_bid", Decimal("-1"))
+    with pytest.raises(ValueError, match="invalid reference_entry_bid"):
+        validate_account_quantity_mode(account2)
+
+    account3, pos3 = broker_account_with_position()
+    object.__setattr__(pos3, "reference_entry_bid", Decimal("1.08000"))
+    object.__setattr__(pos3, "spread_at_entry", Decimal("-0.0001"))
+    with pytest.raises(ValueError, match="invalid spread_at_entry"):
+        validate_account_quantity_mode(account3)
+
+
+def test_positional_constructor_compatibility_preserved():
+    legacy = Position(1, "BUY", 1.08000, 1000, 1.07900)
+    assert legacy.reference_entry_bid is None
+    assert legacy.spread_at_entry is None
+
+    broker = Position(2, "BUY", 1.08000, 0.01, 1.07900, QuantityMode.BROKER_LOTS_MT5, Decimal("0.01"))
+    assert broker.reference_entry_bid is None
+    assert broker.spread_at_entry is None

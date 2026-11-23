@@ -79,29 +79,47 @@ def pips_to_price(pips, instrument: InstrumentSpec) -> float:
     return float(delta)
 
 
-def normalize_price(price, instrument: InstrumentSpec) -> float:
-    """Normalize a price to the instrument tick grid using Decimal arithmetic.
+def normalize_price_decimal(price, instrument: InstrumentSpec) -> Decimal:
+    """Normalize a price to the instrument tick grid as Decimal.
 
-    Rounding is explicit: ROUND_HALF_UP.
+    This is an intentional normalization operation (e.g. computed stop-loss
+    prices). Rounding is explicit: ROUND_HALF_UP. It must NOT be used to repair
+    an invalid/off-tick execution fill or derived execution ASK price; those
+    must be rejected.
+
+    Note: InstrumentSpec.tick_size is an explicitly configured simulation value.
+    Actual broker tick-size verification remains required before live trading.
     """
     price_dec = _to_decimal(price)
     tick = instrument.tick_size
     if tick == 0:
         raise ValueError("tick_size must be non-zero")
 
-    # Quantize onto tick grid, then to configured price digits.
+    quant = Decimal("1").scaleb(-instrument.price_digits)  # 10^-price_digits
     with localcontext() as ctx:
         ctx.prec = 28
         ctx.rounding = ROUND_HALF_UP
         ticks = (price_dec / tick).to_integral_value(rounding=ROUND_HALF_UP)
-        normalized = ticks * tick
-        quant = Decimal("1").scaleb(-instrument.price_digits)  # 10^-price_digits
-        normalized = normalized.quantize(quant, rounding=ROUND_HALF_UP)
-    return float(normalized)
+        normalized = (ticks * tick).quantize(quant, rounding=ROUND_HALF_UP)
+    return normalized
+
+
+def normalize_price(price, instrument: InstrumentSpec) -> float:
+    """Normalize a price to the instrument tick grid using Decimal arithmetic.
+
+    Intentional normalization only (e.g. computed stop-loss prices). Rounding is
+    explicit: ROUND_HALF_UP. Never use this to silently repair invalid/off-tick
+    execution prices.
+    """
+    return float(normalize_price_decimal(price, instrument))
 
 
 def is_price_on_tick(price, instrument: InstrumentSpec) -> bool:
-    """Return True if price aligns to the instrument tick size/grid."""
+    """Return True if price aligns to the instrument tick size/grid.
+
+    This is validation only: it does not round or normalize. Off-tick execution
+    prices must be rejected by callers, not repaired.
+    """
     price_dec = _to_decimal(price)
     tick = instrument.tick_size
     if tick == 0:

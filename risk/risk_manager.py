@@ -182,6 +182,33 @@ def validate_broker_position_quantity_state(position: Position) -> None:
             "quantity mirror does not match volume_lots."
         )
 
+    reference_entry_bid = getattr(position, "reference_entry_bid", None)
+    spread_at_entry = getattr(position, "spread_at_entry", None)
+    has_ref = reference_entry_bid is not None
+    has_spread = spread_at_entry is not None
+    if has_ref != has_spread:
+        raise ValueError(
+            f"Position {_position_id(position)} has malformed spread metadata: "
+            "reference_entry_bid and spread_at_entry must both be present or both be absent."
+        )
+    if has_ref:
+        if isinstance(reference_entry_bid, bool) or not isinstance(reference_entry_bid, Decimal):
+            raise ValueError(
+                f"Position {_position_id(position)} has invalid reference_entry_bid."
+            )
+        if not reference_entry_bid.is_finite() or reference_entry_bid <= 0:
+            raise ValueError(
+                f"Position {_position_id(position)} has invalid reference_entry_bid."
+            )
+        if isinstance(spread_at_entry, bool) or not isinstance(spread_at_entry, Decimal):
+            raise ValueError(
+                f"Position {_position_id(position)} has invalid spread_at_entry."
+            )
+        if not spread_at_entry.is_finite() or spread_at_entry < 0:
+            raise ValueError(
+                f"Position {_position_id(position)} has invalid spread_at_entry."
+            )
+
 
 def calculate_open_risk(positions: list[Position]) -> float:
     """Calculate the combined planned risk of existing open positions."""
