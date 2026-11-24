@@ -1671,3 +1671,124 @@ def test_defensive_consistency_rejects_inconsistent_sell_execution_fill_without_
     assert opened["count"] == 0
     assert_account_unchanged(account, snap)
     assert order in om_mod.simulated_broker_orders
+
+
+# --- Stage 3.4.3b.1: entry commission accounting in order manager ---
+
+
+from config.commission import CommissionBasis, CommissionModel
+
+
+def test_place_simulated_broker_order_deducts_entry_commission_and_rolls_back_on_record_failure(monkeypatch):
+    account = create_account(1000.00)
+    account.account_currency = "USD"
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    snap = snapshot_account(account)
+
+    import execution.order_manager as om
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("record failed")
+
+    monkeypatch.setattr(om, "_record_broker_order", boom)
+    with pytest.raises(RuntimeError, match="record failed"):
+        place_simulated_broker_order(
+            **base_kwargs(
+                account=account,
+                volume_lots=Decimal("0.10"),
+                starting_balance=1000.00,
+                commission_model=model,
+                account_currency="USD",
+            )
+        )
+
+    assert_account_unchanged(account, snap)
+    assert simulated_broker_orders == []
+
+
+def test_place_simulated_broker_order_rejects_nonzero_commission_without_account_currency():
+    account = create_account(1000.00)
+    snap = snapshot_account(account)
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=Decimal("0.10"), starting_balance=1000.00, commission_model=model)
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "missing_account_currency"
+    assert_account_unchanged(account, snap)
+
+
+def test_place_simulated_broker_order_rejects_commission_currency_mismatch_before_mutation():
+    account = create_account(1000.00)
+    account.account_currency = "USD"
+    snap = snapshot_account(account)
+    model = CommissionModel(rate=Decimal("1"), currency="EUR", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            volume_lots=Decimal("0.01"),
+            starting_balance=1000.00,
+            commission_model=model,
+            account_currency="USD",
+        )
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "position_open_failed"
+    assert_account_unchanged(account, snap)
+
+
+def test_place_simulated_broker_order_zero_commission_preserves_behavior():
+    account = create_account(1000.00)
+    account.account_currency = "USD"
+    model = CommissionModel(rate=Decimal("0"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            volume_lots=Decimal("0.01"),
+            starting_balance=1000.00,
+            commission_model=model,
+            account_currency="USD",
+        )
+    )
+    assert order["status"] == "SIMULATED"
+    assert account.balance == pytest.approx(1000.00)
+    assert account.open_positions[0].entry_commission_money == Decimal("0")
+
+
+def test_place_simulated_broker_order_rejects_invalid_commission_model_type_before_mutation():
+    account = create_account(1000.00)
+    account.account_currency = "USD"
+    snap = snapshot_account(account)
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            volume_lots=Decimal("0.10"),
+            starting_balance=1000.00,
+            commission_model="not-a-model",
+            account_currency="USD",
+        )
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "invalid_commission_model"
+    assert_account_unchanged(account, snap)
+    assert all(o.get("position_id") != order.get("position_id") or o["status"] != "SIMULATED" for o in simulated_broker_orders)
+
+
+@pytest.mark.parametrize("bad_currency", ["US", "USDT", "U$D", "US1", "", "   ", 123])
+def test_place_simulated_broker_order_rejects_invalid_account_currency_before_mutation(bad_currency):
+    account = create_account(1000.00)
+    snap = snapshot_account(account)
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            volume_lots=Decimal("0.10"),
+            starting_balance=1000.00,
+            commission_model=model,
+            account_currency=bad_currency,
+        )
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "invalid_account_currency"
+    assert_account_unchanged(account, snap)
+    assert not any(o.get("status") == "SIMULATED" and o.get("symbol") == EURUSDm_EXNESS_STANDARD_SPEC.symbol for o in simulated_broker_orders if o is order)

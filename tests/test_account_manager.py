@@ -1998,3 +1998,225 @@ def test_positional_constructor_compatibility_preserved():
     broker = Position(2, "BUY", 1.08000, 0.01, 1.07900, QuantityMode.BROKER_LOTS_MT5, Decimal("0.01"))
     assert broker.reference_entry_bid is None
     assert broker.spread_at_entry is None
+
+
+# --- Stage 3.4.3b.1: entry commission accounting ---
+
+
+from config.commission import CommissionBasis, CommissionModel
+
+
+def test_open_broker_position_deducts_entry_commission_atomically():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert account.balance == pytest.approx(999.65)
+    assert pos.entry_commission_money == Decimal("0.35")
+    assert pos.exit_commission_money == Decimal("0")
+    assert pos.total_commission_money == Decimal("0.35")
+    assert pos.commission_currency == "USD"
+    assert pos.commission_basis == CommissionBasis.PER_LOT_PER_SIDE
+    assert pos.commission_rate == Decimal("3.5")
+
+
+def test_open_broker_position_zero_commission_preserves_behavior():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("0"), currency="USD", basis=CommissionBasis.PER_LOT_ROUND_TRIP)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert account.balance == pytest.approx(1000.00)
+    assert pos.entry_commission_money == Decimal("0")
+    assert pos.exit_commission_money == Decimal("0")
+    assert pos.total_commission_money == Decimal("0")
+    assert pos.commission_currency == "USD"
+
+
+def test_open_broker_position_missing_commission_model_preserves_behavior():
+    account = create_account(1000.00)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+    )
+    assert account.balance == pytest.approx(1000.00)
+    assert pos.entry_commission_money is None
+    assert pos.commission_currency is None
+
+
+def test_open_broker_position_rejects_currency_mismatch_before_mutation():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="EUR", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    snap = (account.balance, account.next_position_id, account.quantity_mode, list(account.open_positions))
+    with pytest.raises(ValueError, match="commission currency must match account currency"):
+        open_broker_position(
+            account=account,
+            action="BUY",
+            entry_price=1.08000,
+            volume_lots=Decimal("0.10"),
+            stop_loss_price=1.07900,
+            broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+            commission_model=model,
+            account_currency="USD",
+        )
+    assert (account.balance, account.next_position_id, account.quantity_mode, list(account.open_positions)) == snap
+
+
+def test_open_broker_position_rejects_missing_account_currency_for_nonzero_commission():
+    account = create_account(1000.00)
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    snap = (account.balance, account.next_position_id, account.quantity_mode, list(account.open_positions))
+    with pytest.raises(ValueError, match="account_currency is required for non-zero commission"):
+        open_broker_position(
+            account=account,
+            action="BUY",
+            entry_price=1.08000,
+            volume_lots=Decimal("0.10"),
+            stop_loss_price=1.07900,
+            broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+            commission_model=model,
+        )
+    assert (account.balance, account.next_position_id, account.quantity_mode, list(account.open_positions)) == snap
+
+
+def test_open_broker_position_uses_canonical_volume_lots_for_commission():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("2"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert pos.volume_lots == Decimal("0.10")
+    assert pos.entry_commission_money == Decimal("0.20")
+    assert account.balance == pytest.approx(999.80)
+
+
+def test_position_commission_metadata_immutable():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    with pytest.raises(AttributeError):
+        pos.entry_commission_money = Decimal("0")  # type: ignore[misc]
+
+
+def test_open_broker_position_rolls_back_on_position_append_failure(monkeypatch):
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+
+    class BoomList(list):
+        def append(self, _pos):
+            raise RuntimeError("append failed")
+
+    account.open_positions = BoomList(account.open_positions)
+    snap = (account.balance, account.next_position_id, account.quantity_mode, list(account.open_positions), account.account_currency)
+    with pytest.raises(RuntimeError, match="append failed"):
+        open_broker_position(
+            account=account,
+            action="BUY",
+            entry_price=1.08000,
+            volume_lots=Decimal("0.10"),
+            stop_loss_price=1.07900,
+            broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+            commission_model=model,
+            account_currency="USD",
+        )
+    assert (account.balance, account.next_position_id, account.quantity_mode, list(account.open_positions), account.account_currency) == snap
+
+
+def test_open_broker_position_rejects_explicit_account_currency_conflict_before_mutation():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    snap = (
+        account.balance,
+        account.next_position_id,
+        account.quantity_mode,
+        list(account.open_positions),
+        account.account_currency,
+    )
+    with pytest.raises(ValueError, match="account_currency does not match account.account_currency"):
+        open_broker_position(
+            account=account,
+            action="BUY",
+            entry_price=1.08000,
+            volume_lots=Decimal("0.10"),
+            stop_loss_price=1.07900,
+            broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+            commission_model=model,
+            account_currency="EUR",
+        )
+    assert (
+        account.balance,
+        account.next_position_id,
+        account.quantity_mode,
+        list(account.open_positions),
+        account.account_currency,
+    ) == snap
+
+
+def test_close_broker_position_preserves_gross_pnl_and_entry_commission_scope():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=Decimal("1.08000"),
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    balance_after_open = account.balance
+    assert balance_after_open == pytest.approx(999.65)
+
+    pnl = close_broker_position(account, pos.position_id, Decimal("1.08100"), BROKER_CTX)
+
+    assert pnl == Decimal("10.00000")
+    assert account.balance == pytest.approx(1009.65)
+    assert account.open_positions == []
+    assert len(account.closed_positions) == 1
+    closed = account.closed_positions[0]
+    assert closed["pnl_money"] == Decimal("10.00000")
+    assert "net_pnl_money" not in closed
+    assert "entry_commission_money" not in closed
+    assert "exit_commission_money" not in closed
+    assert pos.entry_commission_money == Decimal("0.35")
+    assert pos.exit_commission_money == Decimal("0")
+    assert pos.total_commission_money == Decimal("0.35")
+    assert pos.commission_currency == "USD"
+    assert pos.commission_basis == CommissionBasis.PER_LOT_PER_SIDE
+    assert pos.commission_rate == Decimal("3.5")

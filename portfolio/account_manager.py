@@ -9,6 +9,11 @@ from config.broker_spec import (
     is_volume_on_step,
     validate_volume_finite_and_positive,
 )
+from config.commission import (
+    CommissionBasis,
+    CommissionModel,
+    calculate_entry_commission,
+)
 from config.quantity import QuantityMode
 from config.settings import INITIAL_BALANCE
 from config.spread import SpreadModel
@@ -151,6 +156,100 @@ def _validate_spread_metadata(reference_entry_bid, spread_at_entry) -> tuple[Dec
     return ref_dec, spread_dec
 
 
+def _validate_commission_currency(value) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("commission_currency must be a 3-letter alphabetic currency code.")
+    normalized = value.strip().upper()
+    if len(normalized) != 3 or not normalized.isascii() or not normalized.isalpha():
+        raise ValueError("commission_currency must be a 3-letter alphabetic currency code.")
+    return normalized
+
+
+def _validate_commission_basis_value(value) -> CommissionBasis | None:
+    if value is None:
+        return None
+    if isinstance(value, CommissionBasis):
+        return value
+    if isinstance(value, str):
+        try:
+            return CommissionBasis[value]
+        except KeyError:
+            try:
+                return CommissionBasis(value)
+            except ValueError as exc:
+                raise ValueError("commission_basis must be a valid CommissionBasis.") from exc
+    raise ValueError("commission_basis must be a valid CommissionBasis.")
+
+
+def _validate_position_commission_metadata(
+    entry_commission_money,
+    exit_commission_money,
+    total_commission_money,
+    commission_currency,
+    commission_basis,
+    commission_rate,
+) -> dict:
+    """Validate optional broker commission metadata.
+
+    Stage 3.4.3b.1 scope: entry-side commission accounting metadata only.
+    Exit commission may be present only as a non-negative precomputed/reserved
+    amount consistent with stored commission model metadata; exit deduction is
+    not performed in this stage.
+    """
+    values = {
+        "entry_commission_money": entry_commission_money,
+        "exit_commission_money": exit_commission_money,
+        "total_commission_money": total_commission_money,
+        "commission_currency": commission_currency,
+        "commission_basis": commission_basis,
+        "commission_rate": commission_rate,
+    }
+    present = [key for key, value in values.items() if value is not None]
+    if not present:
+        return {key: None for key in values}
+
+    required = {
+        "entry_commission_money",
+        "commission_currency",
+        "commission_basis",
+        "commission_rate",
+    }
+    missing = sorted(required.difference(present))
+    if missing:
+        raise ValueError(
+            "Commission metadata is incomplete; missing: " + ", ".join(missing)
+        )
+
+    currency = _validate_commission_currency(commission_currency)
+    basis = _validate_commission_basis_value(commission_basis)
+    rate = _validate_optional_non_negative_decimal(commission_rate, "commission_rate")
+    entry = _validate_optional_non_negative_decimal(entry_commission_money, "entry_commission_money")
+    exit_money = _validate_optional_non_negative_decimal(exit_commission_money, "exit_commission_money")
+    total = _validate_optional_non_negative_decimal(total_commission_money, "total_commission_money")
+
+    if rate is None or entry is None or currency is None or basis is None:
+        raise ValueError("Commission metadata is incomplete.")
+
+    # Validate that basis/rate are a coherent commission model.
+    CommissionModel(rate=rate, currency=currency, basis=basis)
+
+    if total is not None:
+        expected_total = entry if exit_money is None else (entry + exit_money)
+        if total != expected_total:
+            raise ValueError("total_commission_money must equal entry_commission_money plus exit_commission_money.")
+
+    return {
+        "entry_commission_money": entry,
+        "exit_commission_money": exit_money,
+        "total_commission_money": total,
+        "commission_currency": currency,
+        "commission_basis": basis,
+        "commission_rate": rate,
+    }
+
+
 @dataclass
 class Position:
     """Represent one simulated EUR/USD trading position.
@@ -174,6 +273,12 @@ class Position:
     volume_lots: Decimal | None = None
     reference_entry_bid: Decimal | None = None
     spread_at_entry: Decimal | None = None
+    entry_commission_money: Decimal | None = None
+    exit_commission_money: Decimal | None = None
+    total_commission_money: Decimal | None = None
+    commission_currency: str | None = None
+    commission_basis: CommissionBasis | None = None
+    commission_rate: Decimal | None = None
 
     def __post_init__(self) -> None:
         self._validate_and_normalize_state()
@@ -191,12 +296,26 @@ class Position:
         object.__setattr__(self, "spread_at_entry", spread)
         has_spread_metadata = ref_bid is not None
 
+        commission_fields = _validate_position_commission_metadata(
+            getattr(self, "entry_commission_money", None),
+            getattr(self, "exit_commission_money", None),
+            getattr(self, "total_commission_money", None),
+            getattr(self, "commission_currency", None),
+            getattr(self, "commission_basis", None),
+            getattr(self, "commission_rate", None),
+        )
+        for key, value in commission_fields.items():
+            object.__setattr__(self, key, value)
+        has_commission_metadata = any(value is not None for value in commission_fields.values())
+
         if mode is QuantityMode.LEGACY_BASE_UNITS:
             object.__setattr__(self, "quantity", _validate_legacy_quantity(self.quantity))
             if self.volume_lots is not None:
                 raise ValueError("Legacy positions must not include volume_lots.")
             if has_spread_metadata:
                 raise ValueError("Legacy positions must not include spread metadata.")
+            if has_commission_metadata:
+                raise ValueError("Legacy positions must not include commission metadata.")
             object.__setattr__(self, "volume_lots", None)
             object.__setattr__(self, "reference_entry_bid", None)
             object.__setattr__(self, "spread_at_entry", None)
@@ -228,7 +347,7 @@ class Position:
             object.__setattr__(self, key, value)
             return
 
-        # Quantity-mode/spread-metadata invariants are security/correctness
+        # Quantity-mode/spread-metadata/commission invariants are security/correctness
         # critical. Block direct mutation after construction.
         if key in {
             "quantity_mode",
@@ -236,6 +355,12 @@ class Position:
             "volume_lots",
             "reference_entry_bid",
             "spread_at_entry",
+            "entry_commission_money",
+            "exit_commission_money",
+            "total_commission_money",
+            "commission_currency",
+            "commission_basis",
+            "commission_rate",
         }:
             raise AttributeError(
                 f"Position.{key} is immutable after construction; create a new Position."
@@ -282,6 +407,58 @@ def _validate_position_spread_metadata_state(position: Position, mode: QuantityM
         raise _position_state_error(position, "has invalid spread_at_entry.")
 
 
+def _validate_position_commission_metadata_state(position: Position, mode: QuantityMode) -> None:
+    """Validate optional commission metadata without applying charges."""
+    entry = getattr(position, "entry_commission_money", None)
+    exit_money = getattr(position, "exit_commission_money", None)
+    total = getattr(position, "total_commission_money", None)
+    currency = getattr(position, "commission_currency", None)
+    basis = getattr(position, "commission_basis", None)
+    rate = getattr(position, "commission_rate", None)
+
+    values = [entry, exit_money, total, currency, basis, rate]
+    if all(value is None for value in values):
+        return
+
+    if mode is QuantityMode.LEGACY_BASE_UNITS:
+        raise _position_state_error(
+            position, "has malformed legacy state: commission metadata must be None."
+        )
+    if mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise _position_state_error(position, "has unsupported quantity_mode.")
+
+    required = [entry, currency, basis, rate]
+    if any(value is None for value in required):
+        raise _position_state_error(position, "has incomplete commission metadata.")
+
+    if isinstance(entry, bool) or not isinstance(entry, Decimal) or not entry.is_finite() or entry < 0:
+        raise _position_state_error(position, "has invalid entry_commission_money.")
+    if exit_money is not None and (
+        isinstance(exit_money, bool) or not isinstance(exit_money, Decimal) or not exit_money.is_finite() or exit_money < 0
+    ):
+        raise _position_state_error(position, "has invalid exit_commission_money.")
+    if total is not None and (
+        isinstance(total, bool) or not isinstance(total, Decimal) or not total.is_finite() or total < 0
+    ):
+        raise _position_state_error(position, "has invalid total_commission_money.")
+    if not isinstance(currency, str) or len(currency) != 3 or not currency.isascii() or not currency.isalpha() or currency != currency.upper():
+        raise _position_state_error(position, "has invalid commission_currency.")
+    if not isinstance(basis, CommissionBasis):
+        raise _position_state_error(position, "has invalid commission_basis.")
+    if isinstance(rate, bool) or not isinstance(rate, Decimal) or not rate.is_finite() or rate < 0:
+        raise _position_state_error(position, "has invalid commission_rate.")
+
+    try:
+        CommissionModel(rate=rate, currency=currency, basis=basis)
+    except Exception:
+        raise _position_state_error(position, "has invalid commission metadata.")
+
+    if total is not None:
+        expected_total = entry if exit_money is None else (entry + exit_money)
+        if total != expected_total:
+            raise _position_state_error(position, "has inconsistent total_commission_money.")
+
+
 def _validate_position_state_for_account(position: Position) -> QuantityMode:
     """Validate a position's quantity-mode invariants for account-level checks.
 
@@ -309,6 +486,7 @@ def _validate_position_state_for_account(position: Position) -> QuantityMode:
                 position, "has malformed legacy state: volume_lots must be None."
             )
         _validate_position_spread_metadata_state(position, mode)
+        _validate_position_commission_metadata_state(position, mode)
         return mode
 
     if mode is QuantityMode.BROKER_LOTS_MT5:
@@ -323,6 +501,7 @@ def _validate_position_state_for_account(position: Position) -> QuantityMode:
                 "has malformed broker state: quantity mirror does not match volume_lots.",
             )
         _validate_position_spread_metadata_state(position, mode)
+        _validate_position_commission_metadata_state(position, mode)
         return mode
 
     raise _position_state_error(position, "has unsupported quantity_mode.")
@@ -395,15 +574,34 @@ class Account:
     closed_positions: list[dict] = field(default_factory=list)
     next_position_id: int = 1
     quantity_mode: QuantityMode | None = None
+    account_currency: str | None = None
 
 
-def create_account(initial_balance: float = INITIAL_BALANCE) -> Account:
+def _validate_account_currency(account_currency) -> str | None:
+    if account_currency is None:
+        return None
+    if not isinstance(account_currency, str):
+        raise ValueError("account_currency must be a 3-letter alphabetic currency code.")
+    normalized = account_currency.strip().upper()
+    if len(normalized) != 3 or not normalized.isascii() or not normalized.isalpha():
+        raise ValueError("account_currency must be a 3-letter alphabetic currency code.")
+    return normalized
+
+
+def create_account(
+    initial_balance: float = INITIAL_BALANCE,
+    account_currency: str | None = None,
+) -> Account:
     """Create an account with a validated starting balance."""
 
     if initial_balance <= 0:
         raise ValueError("Initial balance must be greater than zero.")
 
-    return Account(balance=initial_balance, quantity_mode=None)
+    return Account(
+        balance=initial_balance,
+        quantity_mode=None,
+        account_currency=_validate_account_currency(account_currency),
+    )
 
 
 def open_position(
@@ -478,6 +676,8 @@ def open_broker_position(
     broker_spec: BrokerSymbolSpec,
     reference_entry_bid: Decimal | None = None,
     spread_at_entry: Decimal | None = None,
+    commission_model: CommissionModel | None = None,
+    account_currency: str | None = None,
 ) -> Position:
     """Record a validated broker-lot position in the account.
 
@@ -489,19 +689,22 @@ def open_broker_position(
     reference stop trigger. Optional spread metadata may be supplied only for
     broker positions and must be supplied/omitted together.
 
+    Stage 3.4.3b.1 (entry commission, additive):
+    - Optional commission_model may be supplied. None or zero-rate commission
+      preserves existing behavior.
+    - Non-zero commission requires explicit account currency; it is never
+      inferred from broker symbol profit currency.
+    - Entry commission is calculated from canonical volume_lots after validation.
+    - Entry commission deduction and position creation are atomic; any failure
+      leaves account balance/positions/id/mode unchanged.
+    - Commission metadata stored on Position is sufficient for later exit
+      commission calculation. Exit commission is not deducted in this stage.
+
     Stage 3.3.4 contract:
     - Canonical execution-price consistency is validated defensively.
     - For spread-aware positions, entry_price must be exactly consistent with
       reference_entry_bid/spread_at_entry (BUY: ref+spread, SELL: ref) using
       exact Decimal comparison. No approximate float tolerance is used.
-    - The public float-based API is preserved. To avoid float-representation
-      precision loss at this boundary, entry_price may be provided as a Decimal
-      canonical execution price (additive path). When float/int is provided, the
-      canonical value is Decimal(str(entry_price)).
-    - Position.entry_price remains float for storage/API compatibility; callers
-      that require lossless canonical representation should pass Decimal and/or
-      use reference_entry_bid+spread_at_entry metadata.
-    - Legacy/no-spread positions do not require spread metadata.
     """
     if not isinstance(account, Account):
         raise ValueError("Account must be an Account.")
@@ -531,6 +734,44 @@ def open_broker_position(
     canonical_volume = _validate_broker_position_volume(volume_lots, broker_spec)
     ref_bid_dec, spread_dec = _validate_spread_metadata(reference_entry_bid, spread_at_entry)
     has_spread_metadata = ref_bid_dec is not None
+
+    explicit_account_currency = _validate_account_currency(account_currency)
+    if explicit_account_currency is not None and getattr(account, "account_currency", None) is not None:
+        existing_account_currency = _validate_account_currency(getattr(account, "account_currency", None))
+        if existing_account_currency != explicit_account_currency:
+            raise ValueError("account_currency does not match account.account_currency.")
+
+    resolved_account_currency = explicit_account_currency or _validate_account_currency(
+        getattr(account, "account_currency", None)
+    )
+
+    entry_commission_money = None
+    exit_commission_money = None
+    total_commission_money = None
+    commission_currency = None
+    commission_basis = None
+    commission_rate = None
+
+    if commission_model is not None:
+        if not isinstance(commission_model, CommissionModel):
+            raise ValueError("commission_model must be a CommissionModel.")
+        commission_model = CommissionModel(
+            rate=commission_model.rate,
+            currency=commission_model.currency,
+            basis=commission_model.basis,
+        )
+        commission_rate = commission_model.rate
+        commission_currency = commission_model.currency
+        commission_basis = commission_model.basis
+        if commission_rate > 0 and resolved_account_currency is None:
+            raise ValueError("account_currency is required for non-zero commission.")
+        if resolved_account_currency is not None and commission_currency != resolved_account_currency:
+            raise ValueError("commission currency must match account currency.")
+        entry_commission_money = calculate_entry_commission(canonical_volume, commission_model)
+        # Stage 3.4.3b.1: reserve/record full metadata for later exit accounting;
+        # do not deduct exit commission now.
+        exit_commission_money = Decimal("0")
+        total_commission_money = entry_commission_money + exit_commission_money
 
     if stop_loss_price is not None:
         if isinstance(stop_loss_price, bool) or not isinstance(stop_loss_price, (int, float)):
@@ -591,6 +832,12 @@ def open_broker_position(
             volume_lots=canonical_volume,
             reference_entry_bid=ref_bid_dec,
             spread_at_entry=spread_dec,
+            entry_commission_money=entry_commission_money,
+            exit_commission_money=exit_commission_money,
+            total_commission_money=total_commission_money,
+            commission_currency=commission_currency,
+            commission_basis=commission_basis,
+            commission_rate=commission_rate,
         )
     except Exception:
         # No account mutation has occurred; restore any validator-established mode.
@@ -598,9 +845,44 @@ def open_broker_position(
         raise
 
     # All validations succeeded; mutate account atomically for this primitive.
-    account.open_positions.append(position)
-    account.next_position_id += 1
-    account.quantity_mode = QuantityMode.BROKER_LOTS_MT5
+    snapshot = {
+        "balance": account.balance,
+        "next_position_id": account.next_position_id,
+        "quantity_mode": account.quantity_mode,
+        "open_positions": list(account.open_positions),
+        "closed_positions": list(account.closed_positions),
+        "account_currency": getattr(account, "account_currency", None),
+    }
+    try:
+        with localcontext() as decimal_ctx:
+            decimal_ctx.prec = 28
+            balance_dec = _validate_account_balance_decimal(account)
+            entry_commission_dec = (
+                Decimal("0") if entry_commission_money is None else entry_commission_money
+            )
+            if not isinstance(entry_commission_dec, Decimal) or not entry_commission_dec.is_finite() or entry_commission_dec < 0:
+                raise ValueError("entry_commission_money must be a finite non-negative number.")
+            new_balance_dec = balance_dec - entry_commission_dec
+            if not new_balance_dec.is_finite():
+                raise ValueError("Resulting account balance must be finite.")
+        new_balance = float(new_balance_dec)
+        if not math.isfinite(new_balance):
+            raise ValueError("Resulting account balance must be finite.")
+
+        account.balance = new_balance
+        account.open_positions.append(position)
+        account.next_position_id += 1
+        account.quantity_mode = QuantityMode.BROKER_LOTS_MT5
+        if resolved_account_currency is not None and getattr(account, "account_currency", None) is None:
+            account.account_currency = resolved_account_currency
+    except Exception:
+        account.balance = snapshot["balance"]
+        account.next_position_id = snapshot["next_position_id"]
+        account.quantity_mode = snapshot["quantity_mode"]
+        account.open_positions = snapshot["open_positions"]
+        account.closed_positions = snapshot["closed_positions"]
+        account.account_currency = snapshot["account_currency"]
+        raise
 
     return position
 

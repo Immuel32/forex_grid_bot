@@ -10,6 +10,7 @@ from config.broker_spec import (
     is_volume_on_step,
     validate_volume_finite_and_positive,
 )
+from config.commission import CommissionModel
 from config.instrument import (
     EURUSD_SPEC,
     InstrumentSpec,
@@ -459,6 +460,8 @@ def place_simulated_broker_order(
     instrument: InstrumentSpec = EURUSD_SPEC,
     grid_spacing_pips: float = GRID_SPACING_PIPS,
     spread_model: SpreadModel | None = None,
+    commission_model: CommissionModel | None = None,
+    account_currency: str | None = None,
 ) -> dict:
     """Validate a broker-aware simulated order request and create a broker record.
 
@@ -542,6 +545,21 @@ def place_simulated_broker_order(
         return reject("invalid_spread_model")
     spread_aware = spread_model is not None
     spread_dec = spread_model.spread if spread_aware else None
+
+    if commission_model is not None and not isinstance(commission_model, CommissionModel):
+        return reject("invalid_commission_model")
+    if account_currency is not None:
+        if not isinstance(account_currency, str):
+            return reject("invalid_account_currency")
+        account_currency_norm = account_currency.strip().upper()
+        if len(account_currency_norm) != 3 or not account_currency_norm.isascii() or not account_currency_norm.isalpha():
+            return reject("invalid_account_currency")
+    else:
+        account_currency_norm = None
+    if commission_model is not None and commission_model.rate > 0 and account_currency_norm is None:
+        # Non-zero commission requires explicit account currency; do not infer
+        # from broker symbol profit currency.
+        return reject("missing_account_currency")
 
     # Explicit volume is validated strictly and never rounded/floored.
     # volume_lots=None means automatic sizing requested (not performed in this stage).
@@ -813,6 +831,10 @@ def place_simulated_broker_order(
         if spread_aware:
             open_kwargs["reference_entry_bid"] = reference_entry_bid_dec
             open_kwargs["spread_at_entry"] = spread_dec
+        if commission_model is not None:
+            open_kwargs["commission_model"] = commission_model
+        if account_currency_norm is not None:
+            open_kwargs["account_currency"] = account_currency_norm
         position = open_broker_position(**open_kwargs)
     except (ValueError, TypeError):
         _rollback_account_to_snapshot()
