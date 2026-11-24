@@ -96,6 +96,63 @@ def _validate_trigger_price(
     return numeric
 
 
+def _validate_candle_open_price(value) -> tuple[Decimal, float]:
+    """Validate optional candle open as finite positive.
+
+    Returns (Decimal representation for deterministic comparisons, float for
+    backward-compatible trigger/record fields). The Decimal preserves the exact
+    observed opening price when the caller provides a Decimal; for float/int it
+    uses Decimal(str(value)) to avoid binary float artifacts in comparisons.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ValueError("Candle open must be a finite number greater than zero.")
+    if isinstance(value, Decimal):
+        dec = value
+    else:
+        if not math.isfinite(value):
+            raise ValueError("Candle open must be a finite number greater than zero.")
+        dec = Decimal(str(value))
+    if not dec.is_finite() or dec <= 0:
+        raise ValueError("Candle open must be a finite number greater than zero.")
+    return dec, float(dec)
+
+
+def _select_gap_aware_fill_price(
+    *,
+    action: str,
+    reason: str,
+    trigger_price: float,
+    candle_open,
+) -> float | Decimal:
+    """Select broker-aware gap fill using BID candle open.
+
+    candle_open is a BID price. For SELL exits, the returned value is the BID
+    reference fill price; spread-aware monetary logic converts it to effective
+    ASK exactly once. When candle_open is not provided, preserves configured
+    trigger-price fill.
+    """
+    if candle_open is None:
+        return trigger_price
+
+    open_dec, open_float = _validate_candle_open_price(candle_open)
+    trigger_dec = Decimal(str(trigger_price))
+
+    # Equality at boundary is deterministic and returns the same trigger/open
+    # price. No silent tick normalization/rounding.
+    if reason == "STOP_LOSS":
+        if action == "BUY" and open_dec <= trigger_dec:
+            return candle_open if isinstance(candle_open, Decimal) else open_float
+        if action == "SELL" and open_dec >= trigger_dec:
+            return candle_open if isinstance(candle_open, Decimal) else open_float
+    elif reason == "TAKE_PROFIT":
+        if action == "BUY" and open_dec >= trigger_dec:
+            return candle_open if isinstance(candle_open, Decimal) else open_float
+        if action == "SELL" and open_dec <= trigger_dec:
+            return candle_open if isinstance(candle_open, Decimal) else open_float
+
+    return trigger_price
+
+
 def _evaluate_exit_trigger(
     action: str,
     take_profit,
@@ -103,6 +160,7 @@ def _evaluate_exit_trigger(
     candle_high,
     candle_low,
     *,
+    candle_open=None,
     legacy_price_message: str | None = None,
 ) -> dict | None:
     if action not in ("BUY", "SELL"):
@@ -139,14 +197,25 @@ def _evaluate_exit_trigger(
         hit_stop_loss = sl_f is not None and candle_high_f >= sl_f
 
     # Conservative OHLC assumption: if both levels are touched in the same candle,
-    # assume stop-loss triggers first. Gaps may pass through a level; without
-    # tick-level data we price at the configured trigger level and do not model
-    # actual broker fills.
+    # assume stop-loss triggers first. Gap-aware fills use BID candle open when
+    # provided; otherwise configured trigger-level fill is preserved.
     if hit_stop_loss:
-        return {"exit_price": sl_f, "reason": "STOP_LOSS"}
+        exit_price = _select_gap_aware_fill_price(
+            action=action,
+            reason="STOP_LOSS",
+            trigger_price=sl_f,
+            candle_open=candle_open,
+        )
+        return {"exit_price": exit_price, "reason": "STOP_LOSS"}
 
     if hit_take_profit:
-        return {"exit_price": tp_f, "reason": "TAKE_PROFIT"}
+        exit_price = _select_gap_aware_fill_price(
+            action=action,
+            reason="TAKE_PROFIT",
+            trigger_price=tp_f,
+            candle_open=candle_open,
+        )
+        return {"exit_price": exit_price, "reason": "TAKE_PROFIT"}
 
     return None
 
@@ -157,15 +226,18 @@ def check_exit_trigger(
     stop_loss: float,
     candle_high: float,
     candle_low: float,
+    candle_open=None,
 ) -> dict | None:
     """Check whether a candle triggers a position's exit."""
     # Preserve legacy public validation messages for invalid price inputs.
+    # candle_open is optional and additive; when omitted, trigger-price fill is preserved.
     return _evaluate_exit_trigger(
         action,
         take_profit,
         stop_loss,
         candle_high,
         candle_low,
+        candle_open=candle_open,
         legacy_price_message="Prices must be greater than zero.",
     )
 
@@ -176,6 +248,7 @@ def manage_position_exit(
     stop_loss: float,
     candle_high: float,
     candle_low: float,
+    candle_open=None,
 ) -> dict | None:
     """Close a position if its take-profit or stop-loss is reached."""
 
@@ -199,6 +272,7 @@ def manage_position_exit(
         stop_loss=stop_loss,
         candle_high=candle_high,
         candle_low=candle_low,
+        candle_open=candle_open,
     )
 
     if trigger is None:
@@ -226,14 +300,16 @@ def manage_broker_position_exit(
     candle_high,
     candle_low,
     ctx: MonetaryContext,
+    candle_open=None,
 ) -> dict | None:
     """Close a broker-lot position if its TP/SL is reached on the candle.
 
     Uses canonical broker volume_lots via close_broker_position(). Stop-loss is
     read from position.stop_loss_price; no separate SL argument is accepted.
     TP is optional. SL-only and TP-only exits are supported; if both are
-    missing, the call is rejected. Exit pricing uses the configured trigger
-    level, which may be optimistic on gaps and does not model actual broker fills.
+    missing, the call is rejected. Optional candle_open (BID) enables
+    broker-aware gap-fill selection; when omitted, configured trigger-level
+    fills are preserved for backward compatibility.
     """
     if not isinstance(account, Account):
         raise ValueError("Account must be an Account.")
@@ -279,6 +355,7 @@ def manage_broker_position_exit(
         stop_loss=stop_loss,
         candle_high=candle_high,
         candle_low=candle_low,
+        candle_open=candle_open,
     )
 
     if trigger is None:

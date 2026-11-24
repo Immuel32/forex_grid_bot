@@ -519,15 +519,18 @@ def test_broker_simulation_profit_reduces_daily_loss_before_later_losing_trade(t
 
     # Daily limit 10.0, 0.01 lot * 10 pips = 1.0 risk per entry.
     # Entry 1 @1.0790 sees 9.0; TP +1.0 reduces accumulated daily loss to 8.0.
-    # Entry 2 @1.0800 sees 8.0 (profit reduced daily loss) and TP +1.0 reduces to 7.0.
-    # Entry 3 @1.0780 sees 7.0 and SL -1.0 increases accumulated daily loss to 8.0.
+    # Entry 2 @1.0800 is a SELL. Candle 10:15 opens at 1.0785, gapping below
+    # TP 1.0790, so broker-aware gap fill uses BID open 1.0785 (favorable gap).
+    # SELL P&L = (1.0800 - 1.0785) * 0.01 * 100000 = +1.5, reducing daily loss to 6.5.
+    # Entry 3 @1.0780 sees 6.5 and SL -1.0 increases accumulated daily loss to 7.5.
     assert daily_losses_at_order == [
         (1.079, Decimal("9.0")),
         (1.08, Decimal("8.00000")),
-        (1.078, Decimal("7.00000")),
+        (1.078, Decimal("6.500000")),
     ]
     assert [e["reason"] for e in result["exits"]] == ["TAKE_PROFIT", "TAKE_PROFIT", "STOP_LOSS"]
-    assert [e["pnl_money"] for e in result["exits"]] == [Decimal("1.00000"), Decimal("1.00000"), Decimal("-1.00000")]
+    assert [e["pnl_money"] for e in result["exits"]] == [Decimal("1.00000"), Decimal("1.500000"), Decimal("-1.00000")]
+    assert [e["exit_price"] for e in result["exits"]] == [1.08, 1.0785, 1.077]
     assert [o["status"] for o in result["broker_orders"]] == ["SIMULATED", "SIMULATED", "SIMULATED"]
 
 

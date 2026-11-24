@@ -605,20 +605,26 @@ def open_broker_position(
     return position
 
 
-def _validate_exit_price(exit_price) -> float:
+def _coerce_exit_price_decimal(exit_price) -> Decimal:
     if isinstance(exit_price, bool) or not isinstance(exit_price, (int, float, Decimal)):
         raise ValueError("Exit price must be a finite number.")
     if isinstance(exit_price, Decimal):
-        if not exit_price.is_finite():
-            raise ValueError("Exit price must be a finite number.")
-        exit_f = float(exit_price)
-    else:
+        dec = exit_price
+    elif isinstance(exit_price, (int, float)):
         if not math.isfinite(exit_price):
             raise ValueError("Exit price must be a finite number.")
-        exit_f = float(exit_price)
-    if exit_f <= 0:
+        dec = Decimal(str(exit_price))
+    else:
+        dec = Decimal(str(exit_price))
+    if not dec.is_finite():
+        raise ValueError("Exit price must be a finite number.")
+    if dec <= 0:
         raise ValueError("Exit price must be greater than zero.")
-    return exit_f
+    return dec
+
+
+def _validate_exit_price(exit_price) -> float:
+    return float(_coerce_exit_price_decimal(exit_price))
 
 
 def calculate_position_pnl(
@@ -684,7 +690,7 @@ def calculate_broker_position_pnl_money(
     if mode is not QuantityMode.BROKER_LOTS_MT5:
         raise ValueError("Broker P&L calculation requires BROKER_LOTS_MT5 position.")
 
-    exit_dec = Decimal(str(_validate_exit_price(exit_price)))
+    exit_dec = _coerce_exit_price_decimal(exit_price)
 
     reference_entry_bid = getattr(position, "reference_entry_bid", None)
     spread_at_entry = getattr(position, "spread_at_entry", None)
@@ -897,8 +903,8 @@ def close_broker_position(
 
     ctx = _validate_broker_monetary_context(ctx)
 
-    exit_price_valid = _validate_exit_price(exit_price)
-    exit_price_dec = Decimal(str(exit_price_valid))
+    exit_price_dec = _coerce_exit_price_decimal(exit_price)
+    exit_price_valid = float(exit_price_dec)
 
     account_mode = validate_account_quantity_mode(account)
     if account_mode is not QuantityMode.BROKER_LOTS_MT5:
@@ -922,7 +928,11 @@ def close_broker_position(
         "position_id": position.position_id,
         "action": position.action,
         "entry_price": position.entry_price,
-        "exit_price": exit_price_valid,
+        "exit_price": (
+            exit_price
+            if isinstance(exit_price, Decimal) and exit_price.is_finite() and exit_price > 0
+            else exit_price_valid
+        ),
         "quantity_mode": QuantityMode.BROKER_LOTS_MT5.value,
         "volume_lots": position.volume_lots,
         "pnl_money": pnl_money,

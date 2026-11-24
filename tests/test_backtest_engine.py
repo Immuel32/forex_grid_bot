@@ -437,8 +437,8 @@ def test_manage_broker_position_exit_both_touched_prefers_stop_loss():
     assert result["exit_price"] == 1.07900
 
 
-def test_manage_broker_position_exit_gap_through_stop_uses_configured_level():
-    # Gap down through BUY SL: open/low below SL, no tick-level fill model.
+def test_manage_broker_position_exit_gap_through_stop_uses_configured_level_without_candle_open():
+    # Backward compatibility: without candle_open, configured trigger-level fill is preserved.
     account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
     result = manage_broker_position_exit(
         account=account,
@@ -785,7 +785,8 @@ def test_manage_broker_position_exit_exact_boundaries_buy_and_sell():
     assert sl["exit_price"] == 1.08100
 
 
-def test_manage_broker_position_exit_sell_gap_through_stop_uses_configured_level():
+def test_manage_broker_position_exit_sell_gap_through_stop_uses_configured_level_without_candle_open():
+    # Backward compatibility: without candle_open, configured trigger-level fill is preserved.
     account, pos = broker_account_with_position(action="SELL", entry=1.08000, stop=1.08100)
     result = manage_broker_position_exit(
         account=account,
@@ -879,3 +880,298 @@ def test_manage_broker_position_exit_rejects_corrupted_stored_stop_loss_without_
         assert math.isnan(pos.stop_loss_price)
     else:
         assert pos.stop_loss_price == bad_stop_loss
+
+
+# --- Stage 3.4.2: broker-aware gap-aware exit fills ---
+
+
+def test_manage_broker_position_exit_buy_sl_adverse_gap_uses_candle_open():
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    snap_balance = account.balance
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.07880,
+        candle_low=1.07800,
+        ctx=BROKER_CTX,
+        candle_open=1.07850,
+    )
+    assert result["reason"] == "STOP_LOSS"
+    assert result["exit_price"] == 1.07850
+    assert result["pnl_money"] == Decimal("-1.50")
+    assert account.balance == pytest.approx(snap_balance - 1.5)
+    rec = account.closed_positions[0]
+    assert rec["exit_price"] == 1.07850
+    assert rec["pnl_money"] == Decimal("-1.50")
+    assert rec["quantity_mode"] == "BROKER_LOTS_MT5"
+    assert rec["volume_lots"] == Decimal("0.01")
+
+
+def test_manage_broker_position_exit_sell_sl_adverse_gap_spread_aware_uses_bid_open():
+    account = create_account(1000.0)
+    pos = open_broker_position(
+        account=account,
+        action="SELL",
+        entry_price=Decimal("1.08000"),
+        volume_lots=Decimal("0.01"),
+        stop_loss_price=1.08100,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        reference_entry_bid=Decimal("1.08000"),
+        spread_at_entry=Decimal("0.00020"),
+    )
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.07900,
+        candle_high=1.08200,
+        candle_low=1.08120,
+        ctx=BROKER_CTX,
+        candle_open=1.08150,
+    )
+    assert result["reason"] == "STOP_LOSS"
+    assert result["exit_price"] == 1.08150
+    expected_pnl = (Decimal("1.08000") - Decimal("1.08170")) * Decimal("0.01") * Decimal("100000")
+    assert result["pnl_money"] == expected_pnl
+    assert result["pnl_money"] == Decimal("-1.70")
+    assert account.balance == pytest.approx(998.30)
+    rec = account.closed_positions[0]
+    assert rec["exit_price"] == 1.08150
+    assert rec["pnl_money"] == Decimal("-1.70")
+
+
+def test_manage_broker_position_exit_buy_tp_favorable_gap_spread_aware():
+    account = create_account(1000.0)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=Decimal("1.08020"),
+        volume_lots=Decimal("0.01"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        reference_entry_bid=Decimal("1.08000"),
+        spread_at_entry=Decimal("0.00020"),
+    )
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.08160,
+        candle_low=1.08120,
+        ctx=BROKER_CTX,
+        candle_open=1.08150,
+    )
+    assert result["reason"] == "TAKE_PROFIT"
+    assert result["exit_price"] == 1.08150
+    expected_pnl = (Decimal("1.08150") - Decimal("1.08020")) * Decimal("0.01") * Decimal("100000")
+    assert result["pnl_money"] == expected_pnl
+    assert result["pnl_money"] == Decimal("1.30")
+    assert account.balance == pytest.approx(1001.30)
+
+
+def test_manage_broker_position_exit_sell_tp_favorable_gap_spread_aware():
+    account = create_account(1000.0)
+    pos = open_broker_position(
+        account=account,
+        action="SELL",
+        entry_price=Decimal("1.08100"),
+        volume_lots=Decimal("0.01"),
+        stop_loss_price=1.08200,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        reference_entry_bid=Decimal("1.08100"),
+        spread_at_entry=Decimal("0.00020"),
+    )
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08000,
+        candle_high=1.07980,
+        candle_low=1.07940,
+        ctx=BROKER_CTX,
+        candle_open=1.07950,
+    )
+    assert result["reason"] == "TAKE_PROFIT"
+    assert result["exit_price"] == 1.07950
+    expected_pnl = (Decimal("1.08100") - Decimal("1.07970")) * Decimal("0.01") * Decimal("100000")
+    assert result["pnl_money"] == expected_pnl
+    assert result["pnl_money"] == Decimal("1.30")
+    assert account.balance == pytest.approx(1001.30)
+
+
+@pytest.mark.parametrize(
+    "action,entry,stop,tp,high,low,open_price,expected_reason,expected_price,expected_pnl",
+    [
+        ("BUY", 1.08000, 1.07900, 1.08100, 1.08050, 1.07890, 1.07950, "STOP_LOSS", 1.07900, Decimal("-1.00")),
+        ("SELL", 1.08000, 1.08100, 1.07900, 1.08110, 1.07950, 1.08050, "STOP_LOSS", 1.08100, Decimal("-1.00")),
+        ("BUY", 1.08000, 1.07900, 1.08100, 1.08110, 1.08010, 1.08050, "TAKE_PROFIT", 1.08100, Decimal("1.00")),
+        ("SELL", 1.08000, 1.08100, 1.07900, 1.07990, 1.07890, 1.08050, "TAKE_PROFIT", 1.07900, Decimal("1.00")),
+    ],
+)
+def test_manage_broker_position_exit_no_gap_with_candle_open_unchanged(
+    action, entry, stop, tp, high, low, open_price, expected_reason, expected_price, expected_pnl
+):
+    account, pos = broker_account_with_position(action=action, entry=entry, stop=stop)
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=tp,
+        candle_high=high,
+        candle_low=low,
+        ctx=BROKER_CTX,
+        candle_open=open_price,
+    )
+    assert result["reason"] == expected_reason
+    assert result["exit_price"] == expected_price
+    assert result["pnl_money"] == expected_pnl
+
+
+@pytest.mark.parametrize(
+    "action,entry,stop,tp,high,low,open_price,reason,expected",
+    [
+        ("BUY", 1.08000, 1.07900, 1.08100, 1.08050, 1.07850, 1.07900, "STOP_LOSS", 1.07900),
+        ("SELL", 1.08000, 1.08100, 1.07900, 1.08150, 1.08050, 1.08100, "STOP_LOSS", 1.08100),
+        ("BUY", 1.08000, 1.07900, 1.08100, 1.08150, 1.08050, 1.08100, "TAKE_PROFIT", 1.08100),
+        ("SELL", 1.08000, 1.08100, 1.07900, 1.07950, 1.07850, 1.07900, "TAKE_PROFIT", 1.07900),
+    ],
+)
+def test_manage_broker_position_exit_exact_open_at_trigger_boundary(
+    action, entry, stop, tp, high, low, open_price, reason, expected
+):
+    account, pos = broker_account_with_position(action=action, entry=entry, stop=stop)
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=tp,
+        candle_high=high,
+        candle_low=low,
+        ctx=BROKER_CTX,
+        candle_open=open_price,
+    )
+    assert result["reason"] == reason
+    assert result["exit_price"] == expected
+
+
+def test_manage_broker_position_exit_both_touched_sl_first_then_gap_fill():
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.08150,
+        candle_low=1.07850,
+        ctx=BROKER_CTX,
+        candle_open=1.07880,  # gapped below SL, above low; TP also touched
+    )
+    assert result["reason"] == "STOP_LOSS"
+    assert result["exit_price"] == 1.07880
+    assert result["pnl_money"] == Decimal("-1.20")
+
+
+def test_manage_broker_position_exit_sell_sl_gap_no_double_spread_counting():
+    account = create_account(1000.0)
+    pos = open_broker_position(
+        account=account,
+        action="SELL",
+        entry_price=Decimal("1.08000"),
+        volume_lots=Decimal("0.01"),
+        stop_loss_price=1.08100,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        reference_entry_bid=Decimal("1.08000"),
+        spread_at_entry=Decimal("0.00020"),
+    )
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.07900,
+        candle_high=1.08200,
+        candle_low=1.08120,
+        ctx=BROKER_CTX,
+        candle_open=1.08150,
+    )
+    # Effective exit ASK = 1.08150 + 0.00020 = 1.08170 (once)
+    assert result["pnl_money"] == Decimal("-1.70")
+    # Would be -1.90 if spread were double-counted at exit.
+    assert result["pnl_money"] != Decimal("-1.90")
+
+
+def test_manage_broker_position_exit_no_spread_gap_fill_uses_no_spread_path():
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    # no spread metadata on position created by broker_account_with_position
+    assert pos.reference_entry_bid is None and pos.spread_at_entry is None
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.07880,
+        candle_low=1.07800,
+        ctx=BROKER_CTX,
+        candle_open=1.07850,
+    )
+    assert result["exit_price"] == 1.07850
+    assert result["pnl_money"] == Decimal("-1.50")
+
+
+@pytest.mark.parametrize("bad_open", [0, -1.0, True, float("nan"), float("inf"), float("-inf"), "1.07850"])
+def test_manage_broker_position_exit_rejects_invalid_candle_open_without_mutation(bad_open):
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="Candle open must be a finite number greater than zero"):
+        manage_broker_position_exit(
+            account=account,
+            position_id=pos.position_id,
+            take_profit=1.08100,
+            candle_high=1.07880,
+            candle_low=1.07800,
+            ctx=BROKER_CTX,
+            candle_open=bad_open,
+        )
+    assert_account_snapshot(account, snap)
+
+
+def test_manage_broker_position_exit_preserves_exact_decimal_candle_open():
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, stop=1.07900)
+    open_dec = Decimal("1.0785000000000000001")
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.07880,
+        candle_low=1.07800,
+        ctx=BROKER_CTX,
+        candle_open=open_dec,
+    )
+    assert result["reason"] == "STOP_LOSS"
+    assert result["exit_price"] == open_dec
+    assert isinstance(result["exit_price"], Decimal)
+    rec = account.closed_positions[0]
+    assert rec["exit_price"] == open_dec
+    expected_pnl = (open_dec - Decimal("1.08000")) * Decimal("0.01") * Decimal("100000")
+    assert result["pnl_money"] == expected_pnl
+
+
+def test_check_exit_trigger_gap_aware_additive_optional_param():
+    # Without candle_open, unchanged.
+    assert check_exit_trigger("BUY", 1.08100, 1.07900, 1.07880, 1.07800) == {
+        "exit_price": 1.07900, "reason": "STOP_LOSS"
+    }
+    # With candle_open, gap-aware fill applies.
+    assert check_exit_trigger("BUY", 1.08100, 1.07900, 1.07880, 1.07800, candle_open=1.07850) == {
+        "exit_price": 1.07850, "reason": "STOP_LOSS"
+    }
+
+
+def test_manage_position_exit_gap_aware_additive_optional_param():
+    account = create_account(10.00)
+    position = open_position(account=account, action="BUY", entry_price=1.08000, quantity=1000, stop_loss_price=1.07900)
+    result = manage_position_exit(
+        account=account,
+        position_id=position.position_id,
+        take_profit=1.08100,
+        stop_loss=1.07900,
+        candle_high=1.07880,
+        candle_low=1.07800,
+        candle_open=1.07850,
+    )
+    assert result["reason"] == "STOP_LOSS"
+    assert result["exit_price"] == 1.07850
+    assert result["pnl"] == pytest.approx(-1.5)

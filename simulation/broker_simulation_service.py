@@ -214,6 +214,7 @@ def run_broker_simulation(
                 candle_high=candle_high,
                 candle_low=candle_low,
                 ctx=monetary_context,
+                candle_open=current_candle["open"],
             )
 
             if exit_result is not None:
