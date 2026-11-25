@@ -14,7 +14,11 @@ from execution.order_manager import (
     simulated_broker_orders,
     simulated_orders,
 )
-from portfolio.account_manager import Account, create_account, open_position
+from portfolio.account_manager import Account, create_account, open_broker_position, open_position
+from config.commission import calculate_entry_commission, calculate_exit_commission
+from risk.monetary import MonetaryContext, QuantityMode, calculate_spread_aware_trade_risk_money, calculate_trade_risk_money
+from risk.position_sizer import calculate_broker_open_risk_money
+from risk.risk_manager import calculate_max_trade_risk
 
 
 @pytest.fixture(autouse=True)
@@ -1733,7 +1737,7 @@ def test_place_simulated_broker_order_rejects_commission_currency_mismatch_befor
         )
     )
     assert order["status"] == "REJECTED"
-    assert order["rejection_reason"] == "position_open_failed"
+    assert order["rejection_reason"] == "commission_currency_mismatch"
     assert_account_unchanged(account, snap)
 
 
@@ -1792,3 +1796,530 @@ def test_place_simulated_broker_order_rejects_invalid_account_currency_before_mu
     assert order["rejection_reason"] == "invalid_account_currency"
     assert_account_unchanged(account, snap)
     assert not any(o.get("status") == "SIMULATED" and o.get("symbol") == EURUSDm_EXNESS_STANDARD_SPEC.symbol for o in simulated_broker_orders if o is order)
+
+
+# --- Stage 3.4.3c.2: commission-aware order manager integration ---
+
+
+def _total_candidate_risk(*, action, entry_bid_dec, stop_bid_dec, volume_lots, spec, spread_model=None, commission_model=None):
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
+    if spread_model is not None:
+        price_risk = calculate_spread_aware_trade_risk_money(
+            action=action,
+            entry_bid=entry_bid_dec,
+            stop_bid=stop_bid_dec,
+            quantity=volume_lots,
+            ctx=ctx,
+            spread_model=spread_model,
+        )
+    else:
+        price_risk = calculate_trade_risk_money(
+            entry_price=entry_bid_dec,
+            stop_loss_price=stop_bid_dec,
+            quantity=volume_lots,
+            ctx=ctx,
+        )
+    if commission_model is None or commission_model.rate == 0:
+        return price_risk
+    return price_risk + calculate_entry_commission(volume_lots, commission_model) + calculate_exit_commission(volume_lots, commission_model)
+
+
+def test_auto_sizing_no_commission_model_unchanged():
+    account = create_account(10000.00)
+    snap = create_account(10000.00)
+    base = place_simulated_broker_order(**base_kwargs(account=snap, volume_lots=None, starting_balance=10000.00))
+    order = place_simulated_broker_order(**base_kwargs(account=account, volume_lots=None, starting_balance=10000.00, commission_model=None, account_currency=None))
+    assert order["status"] == base["status"] == "SIMULATED"
+    assert order["volume_lots"] == base["volume_lots"]
+    assert account.open_positions[0].volume_lots == snap.open_positions[0].volume_lots
+
+
+@pytest.mark.parametrize("basis", [CommissionBasis.PER_LOT_PER_SIDE, CommissionBasis.PER_LOT_ROUND_TRIP])
+def test_auto_sizing_zero_rate_commission_equivalent(basis):
+    model = CommissionModel(rate=Decimal("0"), currency="USD", basis=basis)
+    account = create_account(10000.00)
+    base_account = create_account(10000.00)
+    base = place_simulated_broker_order(**base_kwargs(account=base_account, volume_lots=None, starting_balance=10000.00))
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=None, starting_balance=10000.00, commission_model=model, account_currency=None)
+    )
+    assert order["status"] == "SIMULATED"
+    assert order["volume_lots"] == base["volume_lots"]
+
+
+@pytest.mark.parametrize(
+    "basis,rate",
+    [
+        (CommissionBasis.PER_LOT_PER_SIDE, Decimal("3.5")),
+        (CommissionBasis.PER_LOT_ROUND_TRIP, Decimal("7")),
+    ],
+)
+def test_auto_sizing_commission_reduces_volume_and_fits_budgets(basis, rate):
+    spec = EURUSDm_EXNESS_STANDARD_SPEC
+    account = create_account(10000.00)
+    base_account = create_account(10000.00)
+    model = CommissionModel(rate=rate, currency="USD", basis=basis)
+    base = place_simulated_broker_order(**base_kwargs(account=base_account, volume_lots=None, starting_balance=10000.00))
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=None, starting_balance=10000.00, commission_model=model, account_currency="USD")
+    )
+    assert base["status"] == "SIMULATED"
+    assert order["status"] == "SIMULATED"
+    assert order["volume_lots"] < base["volume_lots"]
+    total = _total_candidate_risk(
+        action="BUY",
+        entry_bid_dec=Decimal("1.08000"),
+        stop_bid_dec=Decimal("1.07900"),
+        volume_lots=order["volume_lots"],
+        spec=spec,
+        commission_model=model,
+    )
+    assert total <= Decimal(str(calculate_max_trade_risk(10000.0)))
+
+
+def test_auto_sizing_spread_aware_commission_fits_budget():
+    spec = EURUSDm_EXNESS_STANDARD_SPEC
+    spread = SpreadModel(Decimal("0.00020"))
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    account = create_account(10000.00)
+    base_account = create_account(10000.00)
+    base = place_simulated_broker_order(
+        **base_kwargs(account=base_account, volume_lots=None, starting_balance=10000.00, spread_model=spread)
+    )
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            volume_lots=None,
+            starting_balance=10000.00,
+            spread_model=spread,
+            commission_model=model,
+            account_currency="USD",
+        )
+    )
+    assert order["status"] == "SIMULATED"
+    assert order["volume_lots"] < base["volume_lots"]
+    total = _total_candidate_risk(
+        action="BUY",
+        entry_bid_dec=Decimal("1.08000"),
+        stop_bid_dec=Decimal("1.07900"),
+        volume_lots=order["volume_lots"],
+        spec=spec,
+        spread_model=spread,
+        commission_model=model,
+    )
+    assert total <= Decimal(str(calculate_max_trade_risk(10000.0)))
+
+
+def test_explicit_volume_no_commission_unchanged():
+    account = create_account(10000.00)
+    base_account = create_account(10000.00)
+    base = place_simulated_broker_order(**base_kwargs(account=base_account, volume_lots=Decimal("0.10"), starting_balance=10000.00))
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=Decimal("0.10"), starting_balance=10000.00, commission_model=None, account_currency=None)
+    )
+    assert base["status"] == order["status"] == "SIMULATED"
+    assert base["volume_lots"] == order["volume_lots"]
+
+
+def test_explicit_volume_rejected_when_commission_exceeds_individual_budget_without_mutation():
+    # 0.5% of 800 = 4.0. Price risk = 0.001*0.04*100000 = 4.0; commission per-side @4 = 0.32; total 4.32 > 4.0.
+    account = create_account(800.00)
+    snap = snapshot_account(account)
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    price_only = _total_candidate_risk(
+        action="BUY", entry_bid_dec=Decimal("1.08000"), stop_bid_dec=Decimal("1.07900"),
+        volume_lots=Decimal("0.04"), spec=EURUSDm_EXNESS_STANDARD_SPEC, commission_model=None,
+    )
+    total = _total_candidate_risk(
+        action="BUY", entry_bid_dec=Decimal("1.08000"), stop_bid_dec=Decimal("1.07900"),
+        volume_lots=Decimal("0.04"), spec=EURUSDm_EXNESS_STANDARD_SPEC, commission_model=model,
+    )
+    assert price_only == Decimal("4.0000000")
+    assert total == Decimal("4.3200000")
+    assert price_only <= Decimal("4.0")
+    assert total > Decimal("4.0")
+
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=Decimal("0.04"), starting_balance=800.00, commission_model=model, account_currency="USD")
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "per_trade_risk_exceeded"
+    assert_account_unchanged(account, snap)
+
+
+def test_explicit_volume_rejected_when_commission_exceeds_total_open_budget_without_mutation():
+    spec = EURUSDm_EXNESS_STANDARD_SPEC
+    account = create_account(10000.00)
+    # Open existing position consuming most of total-open budget but leaving per-trade room.
+    existing = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=Decimal("1.09000"),
+        volume_lots=Decimal("0.95"),
+        stop_loss_price=1.08900,
+        broker_spec=spec,
+    )
+    assert existing.position_id == 1
+    snap = snapshot_account(account)
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    # candidate: price risk 5.0, commission 0.40, total 5.40; current open 95, total limit 100, per-trade 50.
+    total = _total_candidate_risk(
+        action="BUY", entry_bid_dec=Decimal("1.08000"), stop_bid_dec=Decimal("1.07900"),
+        volume_lots=Decimal("0.05"), spec=spec, commission_model=model,
+    )
+    current_open = calculate_broker_open_risk_money(account.open_positions, MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec))
+    assert current_open == Decimal("95.0000000")
+    assert total == Decimal("5.4000000")
+    assert Decimal("5.0") <= Decimal("50")
+    assert current_open + Decimal("5.0") <= Decimal("100")
+    assert current_open + total > Decimal("100")
+
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=Decimal("0.05"), starting_balance=10000.00, commission_model=model, account_currency="USD")
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "total_open_risk_exceeded"
+    assert_account_unchanged(account, snap)
+
+
+def test_explicit_volume_rejected_when_commission_exceeds_daily_budget_without_mutation():
+    spec = EURUSDm_EXNESS_STANDARD_SPEC
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    # daily loss 96, daily limit 100, candidate price risk 3, commission 0.24, total 3.24 => 99.24 <=100? no, wait
+    # Use daily_loss 97: 97 + 3.24 = 100.24 > 100, but 97 + 3.0 = 100 <= 100
+    total = _total_candidate_risk(
+        action="BUY", entry_bid_dec=Decimal("1.08000"), stop_bid_dec=Decimal("1.07900"),
+        volume_lots=Decimal("0.03"), spec=spec, commission_model=model,
+    )
+    assert Decimal("3.0") <= Decimal("3.0")
+    assert total > Decimal("3.0")
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account, volume_lots=Decimal("0.03"), starting_balance=10000.00,
+            daily_loss=97.0, commission_model=model, account_currency="USD",
+        )
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "daily_loss_exceeded"
+    assert_account_unchanged(account, snap)
+
+
+def test_explicit_volume_spread_aware_commission_rejected_without_mutation():
+    spec = EURUSDm_EXNESS_STANDARD_SPEC
+    spread = SpreadModel(Decimal("0.00020"))
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    account = create_account(1000.00)
+    snap = snapshot_account(account)
+    # BUY spread-aware price risk for 0.03 lots, stop 0.001 below bid, spread 0.0002: (0.0012)*0.03*100000=3.6
+    # commission 8/lot * 0.03 = 0.24; total 3.84 <= 4.0; use 0.04? price 4.8>4 reject by price. Need boundary.
+    # 0.031 not on step 0.01, so use step-aligned case: 0.03 price 3.6, total 3.84 ok. 0.04 price 4.8.
+    # choose account where per-trade is 3.7: 740 balance*0.005=3.7. price 3.6 ok, total 3.84 > 3.7
+    account2 = create_account(740.00)
+    snap2 = snapshot_account(account2)
+    price_only = _total_candidate_risk(
+        action="BUY", entry_bid_dec=Decimal("1.08000"), stop_bid_dec=Decimal("1.07900"),
+        volume_lots=Decimal("0.03"), spec=spec, spread_model=spread, commission_model=None,
+    )
+    total = _total_candidate_risk(
+        action="BUY", entry_bid_dec=Decimal("1.08000"), stop_bid_dec=Decimal("1.07900"),
+        volume_lots=Decimal("0.03"), spec=spec, spread_model=spread, commission_model=model,
+    )
+    assert price_only == Decimal("3.6000000")
+    assert total == Decimal("3.8400000")
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account2, volume_lots=Decimal("0.03"), starting_balance=740.00,
+            spread_model=spread, commission_model=model, account_currency="USD",
+        )
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "per_trade_risk_exceeded"
+    assert_account_unchanged(account2, snap2)
+
+
+@pytest.mark.parametrize("basis,rate", [(CommissionBasis.PER_LOT_PER_SIDE, Decimal("2")), (CommissionBasis.PER_LOT_ROUND_TRIP, Decimal("4"))])
+def test_explicit_volume_commission_aware_both_bases_accept_when_within_budget(basis, rate):
+    account = create_account(10000.00)
+    model = CommissionModel(rate=rate, currency="USD", basis=basis)
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=Decimal("0.10"), starting_balance=10000.00, commission_model=model, account_currency="USD")
+    )
+    assert order["status"] == "SIMULATED"
+    pos = account.open_positions[0]
+    assert pos.entry_commission_money == calculate_entry_commission(Decimal("0.10"), model)
+    # Stage 3.4.3b.1: exit commission reserved as 0 metadata at open; actual exit deducted on close.
+    assert pos.exit_commission_money == Decimal("0")
+    assert pos.total_commission_money == pos.entry_commission_money
+
+
+def test_explicit_volume_missing_account_currency_nonzero_rejected_before_mutation():
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=Decimal("0.10"), starting_balance=10000.00, commission_model=model, account_currency=None)
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "missing_account_currency"
+    assert_account_unchanged(account, snap)
+
+
+def test_explicit_volume_mismatched_currency_nonzero_rejected_before_mutation():
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=Decimal("0.10"), starting_balance=10000.00, commission_model=model, account_currency="EUR")
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "commission_currency_mismatch"
+    assert_account_unchanged(account, snap)
+
+
+def test_zero_rate_missing_currency_allowed_and_no_cost():
+    account = create_account(10000.00)
+    model = CommissionModel(rate=Decimal("0"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=Decimal("0.10"), starting_balance=10000.00, commission_model=model, account_currency=None)
+    )
+    assert order["status"] == "SIMULATED"
+    assert account.balance == pytest.approx(10000.0)
+    assert account.open_positions[0].entry_commission_money == Decimal("0")
+
+
+def test_zero_rate_mismatched_explicit_currency_rejected_before_mutation_no_monetary_cost():
+    # Zero-rate commission has zero monetary cost; mismatch must not create monetary cost.
+    # Account currency metadata must remain consistent, so reject before mutation.
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    model = CommissionModel(rate=Decimal("0"), currency="USD", basis=CommissionBasis.PER_LOT_ROUND_TRIP)
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=Decimal("0.10"), starting_balance=10000.00, commission_model=model, account_currency="EUR")
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "commission_currency_mismatch"
+    assert_account_unchanged(account, snap)
+
+
+def test_successful_order_deducts_entry_commission_exactly_once(monkeypatch):
+    account = create_account(10000.00)
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    calls = {"n": 0}
+    real_open = open_broker_position
+
+    def spy_open(*args, **kwargs):
+        calls["n"] += 1
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr("execution.order_manager.open_broker_position", spy_open)
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=Decimal("0.10"), starting_balance=10000.00, commission_model=model, account_currency="USD")
+    )
+    assert order["status"] == "SIMULATED"
+    assert calls["n"] == 1
+    expected_entry = calculate_entry_commission(Decimal("0.10"), model)
+    assert account.balance == pytest.approx(10000.0 - float(expected_entry))
+    assert account.open_positions[0].entry_commission_money == expected_entry
+
+
+def test_invalid_commission_model_type_rejected_before_mutation_for_explicit_volume():
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=Decimal("0.10"), starting_balance=10000.00, commission_model=object(), account_currency="USD")
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "invalid_commission_model"
+    assert_account_unchanged(account, snap)
+
+
+# ---- Stage 3.4.3d.4.1: optional remaining daily risk budget ----
+
+
+def test_remaining_daily_risk_budget_none_preserves_existing_daily_loss_behavior():
+    account = create_account(1000.00)
+    # 0.5% of 1000 = 5 daily limit, daily loss 3, 0.02 lot * 100 price-move value = 2 risk => allowed
+    order = place_simulated_broker_order(
+        **base_kwargs(account=account, volume_lots=Decimal("0.02"), daily_loss=Decimal("3.0"), starting_balance=1000.00)
+    )
+    assert order["status"] == "SIMULATED"
+    assert "rejection_reason" not in order
+
+
+def test_remaining_daily_risk_budget_passed_to_automatic_sizing(monkeypatch):
+    import execution.order_manager as om
+
+    account = create_account(10000.00)
+    real_sizer = om.calculate_position_size_lots
+    captured = {}
+
+    def spy(**kwargs):
+        captured.update(kwargs)
+        return real_sizer(**kwargs)
+
+    monkeypatch.setattr(om, "calculate_position_size_lots", spy)
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            volume_lots=None,
+            daily_loss=Decimal("99"),
+            starting_balance=10000.00,
+            remaining_daily_risk_budget=Decimal("12.5"),
+        )
+    )
+    assert order["status"] == "SIMULATED"
+    assert captured["remaining_daily_risk_budget"] == Decimal("12.5")
+    assert captured["daily_loss"] == Decimal("99")
+
+
+def test_remaining_daily_risk_budget_explicit_exact_boundary_accepted():
+    account = create_account(10000.00)
+    # price risk for 0.01 lot over 0.0010 stop distance = 1.0
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            volume_lots=Decimal("0.01"),
+            daily_loss=Decimal("999"),
+            starting_balance=10000.00,
+            remaining_daily_risk_budget=Decimal("1.0"),
+        )
+    )
+    assert order["status"] == "SIMULATED"
+    assert account.open_positions[0].volume_lots == Decimal("0.01")
+
+
+def test_remaining_daily_risk_budget_explicit_exceeds_rejected():
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            volume_lots=Decimal("0.01"),
+            daily_loss=Decimal("0"),
+            starting_balance=10000.00,
+            remaining_daily_risk_budget=Decimal("0.99"),
+        )
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "daily_loss_exceeded"
+    assert_account_unchanged(account, snap)
+
+
+def test_remaining_daily_risk_budget_new_path_does_not_add_daily_loss_or_open_risk_again():
+    account = create_account(10000.00)
+    existing = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=Decimal("1.20000"),
+        volume_lots=Decimal("0.90"),
+        stop_loss_price=1.19900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+    )
+    # Full open risk is 90 USD. Old path would fail because daily/open-risk terms overwhelm.
+    # New budget is precomputed remaining daily risk; it must not be reduced again.
+    # Proposed 0.01 lot risk=1.0, total-open allows 10 remaining, so it should pass.
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            volume_lots=Decimal("0.01"),
+            daily_loss=Decimal("999"),
+            starting_balance=10000.00,
+            remaining_daily_risk_budget=Decimal("5.0"),
+        )
+    )
+    assert order["status"] == "SIMULATED"
+    assert existing.position_id in [p.position_id for p in account.open_positions]
+
+
+def test_remaining_daily_risk_budget_individual_and_total_open_risk_still_enforced():
+    account = create_account(10000.00)
+    open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=Decimal("1.20000"),
+        volume_lots=Decimal("0.99"),
+        stop_loss_price=1.19900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+    )
+    snap = snapshot_account(account)
+    # Remaining total-open risk = 1.0 USD; proposed 0.02 lot price risk=2.0 exceeds total-open even with big daily budget.
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            volume_lots=Decimal("0.02"),
+            daily_loss=Decimal("0"),
+            starting_balance=10000.00,
+            remaining_daily_risk_budget=Decimal("100"),
+        )
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "total_open_risk_exceeded"
+    assert_account_unchanged(account, snap)
+
+
+def test_remaining_daily_risk_budget_commission_aware_includes_entry_and_exit_once():
+    account = create_account(10000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    # 0.10 lot: price risk 10, commission 0.8, total 10.8
+    ok = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            volume_lots=Decimal("0.10"),
+            starting_balance=10000.00,
+            commission_model=model,
+            account_currency="USD",
+            remaining_daily_risk_budget=Decimal("10.8"),
+        )
+    )
+    assert ok["status"] == "SIMULATED"
+
+    account2 = create_account(10000.00, account_currency="USD")
+    snap = snapshot_account(account2)
+    bad = place_simulated_broker_order(
+        **base_kwargs(
+            account=account2,
+            volume_lots=Decimal("0.10"),
+            starting_balance=10000.00,
+            commission_model=model,
+            account_currency="USD",
+            remaining_daily_risk_budget=Decimal("10.79"),
+        )
+    )
+    assert bad["status"] == "REJECTED"
+    assert bad["rejection_reason"] == "daily_loss_exceeded"
+    assert_account_unchanged(account2, snap)
+
+
+def test_remaining_daily_risk_budget_zero_rejects_positive_risk():
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            volume_lots=Decimal("0.01"),
+            starting_balance=10000.00,
+            remaining_daily_risk_budget=Decimal("0"),
+        )
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "daily_loss_exceeded"
+    assert_account_unchanged(account, snap)
+
+
+@pytest.mark.parametrize("bad_budget", [True, False, -1, Decimal("-0.01"), float("nan"), float("inf"), "abc", []])
+def test_remaining_daily_risk_budget_invalid_rejected_before_mutation(bad_budget):
+    account = create_account(10000.00)
+    snap = snapshot_account(account)
+    order = place_simulated_broker_order(
+        **base_kwargs(
+            account=account,
+            volume_lots=Decimal("0.01"),
+            starting_balance=10000.00,
+            remaining_daily_risk_budget=bad_budget,
+        )
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "invalid_remaining_daily_risk_budget"
+    assert_account_unchanged(account, snap)

@@ -3,9 +3,18 @@ from decimal import Decimal, ROUND_HALF_EVEN, getcontext, localcontext
 import pytest
 
 from config.broker_spec import EURUSDm_EXNESS_STANDARD_SPEC, BrokerSymbolSpec
+from config.commission import CommissionBasis, CommissionModel, calculate_entry_commission, calculate_exit_commission
+from config.spread import SpreadModel
 from portfolio.account_manager import Position
-from risk.monetary import MonetaryContext, QuantityMode
-from risk.position_sizer import calculate_position_size, calculate_position_size_lots
+from risk.monetary import MonetaryContext, QuantityMode, calculate_spread_aware_trade_risk_money, calculate_trade_risk_money
+from risk.position_sizer import (
+    calculate_broker_open_risk_money,
+    calculate_broker_position_remaining_stop_exposure_money,
+    calculate_broker_remaining_stop_exposure_money,
+    calculate_position_size,
+    calculate_position_size_lots,
+)
+from risk.risk_manager import calculate_max_daily_loss, calculate_max_total_open_risk, calculate_max_trade_risk
 
 
 def make_spec(**overrides):
@@ -629,3 +638,844 @@ def test_broker_sizing_account_risk_limit_blocks_when_spread_uses_budget():
         broker_spec=spec,
     )
     assert lots == Decimal("0")
+
+
+# ---- Stage 3.4.3c.1: commission-aware broker sizing ----
+
+
+def _permitted_risk(account_balance, starting_balance, daily_loss, current_open_risk):
+    individual = Decimal(str(calculate_max_trade_risk(float(account_balance))))
+    total = Decimal(str(calculate_max_total_open_risk(float(account_balance))))
+    daily = Decimal(str(calculate_max_daily_loss(float(starting_balance))))
+    return min(individual, total - Decimal(str(current_open_risk)), daily - Decimal(str(daily_loss)) - Decimal(str(current_open_risk)))
+
+
+def _assert_commission_aware_candidate_within_budgets(
+    *,
+    lots,
+    entry_price,
+    stop_loss_price,
+    account_balance,
+    open_positions,
+    daily_loss,
+    starting_balance,
+    spec,
+    commission_model,
+    action=None,
+    spread_model=None,
+):
+    ctx = MonetaryContext(mode=QuantityMode.BROKER_LOTS_MT5, broker_spec=spec)
+    current_open = calculate_broker_open_risk_money(open_positions or [], ctx)
+    if spread_model is not None:
+        price_risk = calculate_spread_aware_trade_risk_money(
+            action=action,
+            entry_bid=Decimal(str(entry_price)),
+            stop_bid=Decimal(str(stop_loss_price)),
+            quantity=lots,
+            ctx=ctx,
+            spread_model=spread_model,
+        )
+    else:
+        price_risk = calculate_trade_risk_money(
+            entry_price=Decimal(str(entry_price)),
+            stop_loss_price=Decimal(str(stop_loss_price)),
+            quantity=lots,
+            ctx=ctx,
+        )
+    entry_comm = calculate_entry_commission(lots, commission_model)
+    exit_comm = calculate_exit_commission(lots, commission_model)
+    total = price_risk + entry_comm + exit_comm
+    permitted = _permitted_risk(account_balance, starting_balance, daily_loss, current_open)
+    assert total <= permitted
+    assert total <= Decimal(str(calculate_max_trade_risk(float(account_balance))))
+    assert current_open + total <= Decimal(str(calculate_max_total_open_risk(float(account_balance))))
+    assert Decimal(str(daily_loss)) + current_open + total <= Decimal(str(calculate_max_daily_loss(float(starting_balance))))
+    return total
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(entry_price=1.10000, stop_loss_price=1.09900, account_balance=10000.0, starting_balance=10000.0),
+        dict(entry_price=Decimal("1.23456"), stop_loss_price=Decimal("1.23356"), account_balance=Decimal("5000"), daily_loss=Decimal("10"), starting_balance=Decimal("5000")),
+    ],
+)
+def test_commission_aware_no_model_preserves_existing_behavior(kwargs):
+    spec = make_spec()
+    base = calculate_position_size_lots(broker_spec=spec, **kwargs)
+    with_none = calculate_position_size_lots(broker_spec=spec, commission_model=None, account_currency=None, **kwargs)
+    with_none_usd = calculate_position_size_lots(broker_spec=spec, commission_model=None, account_currency="USD", **kwargs)
+    assert with_none == base
+    assert with_none_usd == base
+
+
+@pytest.mark.parametrize("basis", [CommissionBasis.PER_LOT_PER_SIDE, CommissionBasis.PER_LOT_ROUND_TRIP])
+def test_commission_aware_zero_rate_equivalent_to_no_commission(basis):
+    spec = make_spec()
+    kwargs = dict(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+    )
+    base = calculate_position_size_lots(**kwargs)
+    zero_model = CommissionModel(rate=Decimal("0"), currency="USD", basis=basis)
+    with_zero = calculate_position_size_lots(**kwargs, commission_model=zero_model)
+    with_zero_missing_currency = calculate_position_size_lots(**kwargs, commission_model=zero_model, account_currency=None)
+    assert with_zero == base
+    assert with_zero_missing_currency == base
+
+
+@pytest.mark.parametrize(
+    "basis,rate,expected_lots",
+    [
+        (CommissionBasis.PER_LOT_PER_SIDE, Decimal("3.5"), Decimal("0.93")),
+        (CommissionBasis.PER_LOT_ROUND_TRIP, Decimal("7"), Decimal("0.93")),
+    ],
+)
+def test_commission_aware_both_bases_include_entry_and_exit_commission(basis, rate, expected_lots):
+    spec = make_spec()
+    model = CommissionModel(rate=rate, currency="USD", basis=basis)
+    kwargs = dict(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+    )
+    base = calculate_position_size_lots(**kwargs)
+    lots = calculate_position_size_lots(**kwargs, commission_model=model, account_currency="USD")
+    # 0.5% of 10000 = 50 permitted; price risk per lot = 0.001*100000=100 => base 0.50 lots.
+    # Commission per lot = 7 (both cases), total per lot = 107, raw 0.467..., floored 0.46.
+    assert base == Decimal("0.50")
+    assert lots == Decimal("0.46")
+    assert lots < base
+    _assert_commission_aware_candidate_within_budgets(
+        lots=lots,
+        entry_price=kwargs["entry_price"],
+        stop_loss_price=kwargs["stop_loss_price"],
+        account_balance=kwargs["account_balance"],
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        starting_balance=kwargs["starting_balance"],
+        spec=spec,
+        commission_model=model,
+    )
+
+
+def test_commission_aware_spread_aware_includes_price_risk_and_commission():
+    spec = make_spec()
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    spread = SpreadModel(Decimal("0.00020"))
+    kwargs = dict(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+        action="BUY",
+        spread_model=spread,
+    )
+    base = calculate_position_size_lots(**kwargs)
+    lots = calculate_position_size_lots(**kwargs, commission_model=model, account_currency="USD")
+    assert lots < base
+    assert lots > 0
+    _assert_commission_aware_candidate_within_budgets(
+        lots=lots,
+        commission_model=model,
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        entry_price=kwargs["entry_price"],
+        stop_loss_price=kwargs["stop_loss_price"],
+        account_balance=kwargs["account_balance"],
+        starting_balance=kwargs["starting_balance"],
+        spec=spec,
+        action="BUY",
+        spread_model=spread,
+    )
+
+
+def test_commission_aware_flooring_and_step_down_respects_budget():
+    spec = make_spec()
+    # Permitted 5.0 (0.5% of 1000). price risk/lot=100, commission/lot=8, total/lot=108.
+    # Raw 0.046..., floored 0.04; candidate cost 4.32 <= 5.0.
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    lots = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("1000"),  # max trade risk 5
+        starting_balance=Decimal("1000"),
+        broker_spec=spec,
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert lots == Decimal("0.04")
+    _assert_commission_aware_candidate_within_budgets(
+        lots=lots,
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("1000"),
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        starting_balance=Decimal("1000"),
+        spec=spec,
+        commission_model=model,
+    )
+
+    # Permitted 10.0 (0.5% of 2000). total/lot 108 => 0.09 lots costs 9.72, 0.10 costs 10.8>10.
+    lots2 = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("2000"),
+        starting_balance=Decimal("2000"),
+        broker_spec=spec,
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert lots2 == Decimal("0.09")
+    _assert_commission_aware_candidate_within_budgets(
+        lots=lots2,
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("2000"),
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        starting_balance=Decimal("2000"),
+        spec=spec,
+        commission_model=model,
+    )
+
+
+def test_commission_aware_below_minimum_returns_zero():
+    spec = make_spec(volume_min=Decimal("0.10"), volume_step=Decimal("0.01"))
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    lots = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("1200"),
+        starting_balance=Decimal("1200"),
+        broker_spec=spec,
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert lots == Decimal("0")
+
+
+def test_commission_aware_max_volume_respected():
+    spec = make_spec(volume_max=Decimal("0.50"))
+    model = CommissionModel(rate=Decimal("0.1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    lots = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09950"),
+        account_balance=Decimal("100000"),
+        starting_balance=Decimal("100000"),
+        broker_spec=spec,
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert lots == Decimal("0.50")
+    _assert_commission_aware_candidate_within_budgets(
+        lots=lots,
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09950"),
+        account_balance=Decimal("100000"),
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        starting_balance=Decimal("100000"),
+        spec=spec,
+        commission_model=model,
+    )
+
+
+@pytest.mark.parametrize("account_currency", [None, "", "US", "USDT", "USD1", "1USD", "U$D"])
+def test_commission_aware_missing_or_invalid_account_currency_rejected_for_non_zero(account_currency):
+    spec = make_spec()
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    with pytest.raises(ValueError, match="account_currency"):
+        calculate_position_size_lots(
+            entry_price=Decimal("1.10000"),
+            stop_loss_price=Decimal("1.09900"),
+            account_balance=Decimal("10000"),
+            starting_balance=Decimal("10000"),
+            broker_spec=spec,
+            commission_model=model,
+            account_currency=account_currency,
+        )
+
+
+def test_commission_aware_currency_mismatch_rejected():
+    spec = make_spec()
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    with pytest.raises(ValueError, match="commission currency must match account currency"):
+        calculate_position_size_lots(
+            entry_price=Decimal("1.10000"),
+            stop_loss_price=Decimal("1.09900"),
+            account_balance=Decimal("10000"),
+            starting_balance=Decimal("10000"),
+            broker_spec=spec,
+            commission_model=model,
+            account_currency="EUR",
+        )
+
+
+def test_commission_aware_zero_rate_missing_currency_allowed():
+    spec = make_spec()
+    model = CommissionModel(rate=Decimal("0"), currency="USD", basis=CommissionBasis.PER_LOT_ROUND_TRIP)
+    lots = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+        commission_model=model,
+        account_currency=None,
+    )
+    assert lots == Decimal("0.50")
+
+
+def test_commission_aware_decimal_precision_exact_boundary():
+    spec = make_spec(volume_step=Decimal("0.01"), volume_min=Decimal("0.01"))
+    # price risk/lot=100, commission/lot per-side=1, total/lot=101.
+    # account 2020 => max trade risk 10.1, raw 0.1 exactly.
+    model = CommissionModel(rate=Decimal("0.5"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    lots = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("2020"),
+        starting_balance=Decimal("2020"),
+        broker_spec=spec,
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert lots == Decimal("0.10")
+    _assert_commission_aware_candidate_within_budgets(
+        lots=lots,
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("2020"),
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        starting_balance=Decimal("2020"),
+        spec=spec,
+        commission_model=model,
+    )
+
+    # Slightly below boundary should step down to 0.09.
+    lots2 = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("2019"),
+        starting_balance=Decimal("2019"),
+        broker_spec=spec,
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert lots2 == Decimal("0.09")
+    _assert_commission_aware_candidate_within_budgets(
+        lots=lots2,
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("2019"),
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        starting_balance=Decimal("2019"),
+        spec=spec,
+        commission_model=model,
+    )
+
+
+def test_commission_aware_with_existing_open_risk_and_daily_loss():
+    spec = make_spec()
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    existing = make_broker_position(
+        position_id=1,
+        entry_price=1.20000,
+        stop_loss_price=1.19900,
+        volume_lots=Decimal("0.20"),
+    )  # open risk 20.0
+    lots = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),  # total-open limit 100
+        open_positions=[existing],
+        daily_loss=Decimal("70.0"),  # remaining daily 30, remaining open 80, individual 50
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert lots > 0
+    _assert_commission_aware_candidate_within_budgets(
+        lots=lots,
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        open_positions=[existing],
+        daily_loss=Decimal("70.0"),
+        starting_balance=Decimal("10000"),
+        spec=spec,
+        commission_model=model,
+    )
+
+
+def test_commission_aware_invalid_commission_model_type_rejected():
+    spec = make_spec()
+    with pytest.raises(ValueError, match="commission_model must be a CommissionModel"):
+        calculate_position_size_lots(
+            entry_price=Decimal("1.10000"),
+            stop_loss_price=Decimal("1.09900"),
+            account_balance=Decimal("10000"),
+            starting_balance=Decimal("10000"),
+            broker_spec=spec,
+            commission_model=object(),
+            account_currency="USD",
+        )
+
+
+def test_commission_aware_zero_rate_mismatched_currency_allowed_no_cost():
+    spec = make_spec()
+    model = CommissionModel(rate=Decimal("0"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    base = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+    )
+    lots = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+        commission_model=model,
+        account_currency="EUR",
+    )
+    assert lots == base
+
+
+# ---- Stage 3.4.3d.2: remaining stop-exposure helpers ----
+
+
+def _make_remaining_position(
+    *,
+    position_id=1,
+    action="BUY",
+    entry_price=Decimal("1.08000"),
+    stop_loss_price=Decimal("1.07900"),
+    volume_lots=Decimal("0.10"),
+    reference_entry_bid=None,
+    spread_at_entry=None,
+    commission_model=None,
+):
+    kwargs = dict(
+        position_id=position_id,
+        action=action,
+        entry_price=Decimal(str(entry_price)),
+        stop_loss_price=Decimal(str(stop_loss_price)) if stop_loss_price is not None else None,
+        quantity=float(Decimal(str(volume_lots))),
+        quantity_mode=QuantityMode.BROKER_LOTS_MT5,
+        volume_lots=Decimal(str(volume_lots)),
+    )
+    if reference_entry_bid is not None or spread_at_entry is not None:
+        kwargs["reference_entry_bid"] = Decimal(str(reference_entry_bid))
+        kwargs["spread_at_entry"] = Decimal(str(spread_at_entry))
+    if commission_model is not None:
+        entry_comm = calculate_entry_commission(Decimal(str(volume_lots)), commission_model)
+        kwargs["entry_commission_money"] = entry_comm
+        kwargs["exit_commission_money"] = Decimal("0")
+        kwargs["total_commission_money"] = entry_comm
+        kwargs["commission_currency"] = commission_model.currency
+        kwargs["commission_basis"] = commission_model.basis
+        kwargs["commission_rate"] = commission_model.rate
+    return Position(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "action,entry,stop,mark,expected",
+    [
+        ("BUY", "1.08000", "1.07900", "1.08000", "10.00000"),   # at entry = full risk
+        ("BUY", "1.08000", "1.07900", "1.07950", "5.00000"),    # between
+        ("BUY", "1.08000", "1.07900", "1.07900", "0"),          # exact stop
+        ("BUY", "1.08000", "1.07900", "1.07850", "0"),          # beyond stop clamp
+        ("BUY", "1.08000", "1.07900", "1.08100", "20.00000"),   # favorable > initial risk
+        ("SELL", "1.08000", "1.08100", "1.08000", "10.00000"),
+        ("SELL", "1.08000", "1.08100", "1.08050", "5.00000"),
+        ("SELL", "1.08000", "1.08100", "1.08100", "0"),
+        ("SELL", "1.08000", "1.08100", "1.08150", "0"),
+        ("SELL", "1.08000", "1.08100", "1.07900", "20.00000"),
+    ],
+)
+def test_remaining_stop_exposure_no_spread_buy_sell(action, entry, stop, mark, expected):
+    pos = _make_remaining_position(action=action, entry_price=entry, stop_loss_price=stop, volume_lots=Decimal("0.10"))
+    got = calculate_broker_position_remaining_stop_exposure_money(pos, Decimal(mark), BROKER_CTX)
+    assert got == Decimal(expected)
+    assert got >= 0
+
+
+@pytest.mark.parametrize(
+    "action,ref_bid,spread,stop_bid,mark_bid,expected",
+    [
+        # BUY: effective entry ask=1.08020, stop bid=1.07900, full risk=(0.00120)*0.10*100000=12
+        # Mark is BID reference price. At mark==ref_bid (1.08000): gross=-2, stop gross=-12, remaining=10.
+        ("BUY", "1.08000", "0.00020", "1.07900", "1.08000", "10.0000000"),
+        ("BUY", "1.08000", "0.00020", "1.07900", "1.07960", "6.0000000"),
+        ("BUY", "1.08000", "0.00020", "1.07900", "1.07900", "0"),
+        ("BUY", "1.08000", "0.00020", "1.07900", "1.07880", "0"),
+        ("BUY", "1.08000", "0.00020", "1.07900", "1.08100", "20.0000000"),
+        # SELL: effective entry bid=1.08000, stop ask=1.08120, full risk=12
+        ("SELL", "1.08000", "0.00020", "1.08100", "1.08000", "10.0000000"),
+        ("SELL", "1.08000", "0.00020", "1.08100", "1.08060", "4.0000000"),
+        ("SELL", "1.08000", "0.00020", "1.08100", "1.08100", "0"),
+        ("SELL", "1.08000", "0.00020", "1.08100", "1.08120", "0"),
+        ("SELL", "1.08000", "0.00020", "1.08100", "1.07900", "20.0000000"),
+    ],
+)
+def test_remaining_stop_exposure_spread_aware_buy_sell(action, ref_bid, spread, stop_bid, mark_bid, expected):
+    pos = _make_remaining_position(
+        action=action,
+        entry_price=Decimal(ref_bid) + (Decimal(spread) if action == "BUY" else Decimal("0")),
+        stop_loss_price=stop_bid,
+        volume_lots=Decimal("0.10"),
+        reference_entry_bid=ref_bid,
+        spread_at_entry=spread,
+    )
+    got = calculate_broker_position_remaining_stop_exposure_money(pos, Decimal(mark_bid), BROKER_CTX)
+    assert got == Decimal(expected)
+    assert got >= 0
+
+
+def test_remaining_stop_exposure_favorable_mark_can_exceed_initial_risk_no_spread():
+    pos = _make_remaining_position(action="BUY", entry_price="1.08000", stop_loss_price="1.07900", volume_lots=Decimal("0.10"))
+    initial = calculate_broker_position_remaining_stop_exposure_money(pos, Decimal("1.08000"), BROKER_CTX)
+    favorable = calculate_broker_position_remaining_stop_exposure_money(pos, Decimal("1.08200"), BROKER_CTX)
+    assert initial == Decimal("10.00000")
+    assert favorable == Decimal("30.00000")
+    assert favorable > initial
+
+
+def test_remaining_stop_exposure_stop_direction_validation_no_spread():
+    bad_buy = _make_remaining_position(action="BUY", entry_price="1.08000", stop_loss_price="1.08100")
+    bad_sell = _make_remaining_position(action="SELL", entry_price="1.08000", stop_loss_price="1.07900")
+    with pytest.raises(ValueError):
+        calculate_broker_position_remaining_stop_exposure_money(bad_buy, Decimal("1.08000"), BROKER_CTX)
+    with pytest.raises(ValueError):
+        calculate_broker_position_remaining_stop_exposure_money(bad_sell, Decimal("1.08000"), BROKER_CTX)
+
+
+def test_remaining_stop_exposure_stop_direction_validation_spread_aware():
+        # BUY stop bid at/equal effective entry ask is invalid
+        bad_buy = _make_remaining_position(
+            action="BUY",
+            entry_price="1.08020",
+            stop_loss_price="1.08020",
+            reference_entry_bid="1.08000",
+            spread_at_entry="0.00020",
+        )
+        # SELL stop ask = stop_bid + spread = 1.07990, not above entry bid 1.08000
+        bad_sell = _make_remaining_position(
+            action="SELL",
+            entry_price="1.08000",
+            stop_loss_price="1.07970",
+            reference_entry_bid="1.08000",
+            spread_at_entry="0.00020",
+        )
+        with pytest.raises(ValueError, match="stop_bid must be below effective entry ask|Stop-loss"):
+            calculate_broker_position_remaining_stop_exposure_money(bad_buy, Decimal("1.08000"), BROKER_CTX)
+        with pytest.raises(ValueError, match="stop ask must be above effective entry bid|Stop-loss"):
+            calculate_broker_position_remaining_stop_exposure_money(bad_sell, Decimal("1.08000"), BROKER_CTX)
+
+
+@pytest.mark.parametrize("basis", [CommissionBasis.PER_LOT_PER_SIDE, CommissionBasis.PER_LOT_ROUND_TRIP])
+def test_remaining_stop_exposure_commission_bearing_unchanged(basis):
+    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=basis)
+    no_comm = _make_remaining_position(action="BUY", entry_price="1.08000", stop_loss_price="1.07900", volume_lots=Decimal("0.10"))
+    with_comm = _make_remaining_position(
+        action="BUY", entry_price="1.08000", stop_loss_price="1.07900", volume_lots=Decimal("0.10"), commission_model=model
+    )
+    for mark in ["1.08000", "1.07950", "1.07900", "1.07850", "1.08100"]:
+        a = calculate_broker_position_remaining_stop_exposure_money(no_comm, Decimal(mark), BROKER_CTX)
+        b = calculate_broker_position_remaining_stop_exposure_money(with_comm, Decimal(mark), BROKER_CTX)
+        assert a == b
+
+
+def test_remaining_stop_exposure_zero_rate_commission_unchanged():
+    model = CommissionModel(rate=Decimal("0"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = _make_remaining_position(action="SELL", entry_price="1.08000", stop_loss_price="1.08100", volume_lots=Decimal("0.10"), commission_model=model)
+    assert calculate_broker_position_remaining_stop_exposure_money(pos, Decimal("1.08050"), BROKER_CTX) == Decimal("5.00000")
+
+
+@pytest.mark.parametrize("bad_price", [0, -1, Decimal("0"), Decimal("-1"), float("nan"), float("inf"), True, "abc", None, []])
+def test_remaining_stop_exposure_invalid_current_price_rejected(bad_price):
+    pos = _make_remaining_position()
+    with pytest.raises((ValueError, TypeError)):
+        calculate_broker_position_remaining_stop_exposure_money(pos, bad_price, BROKER_CTX)
+
+
+def test_remaining_stop_exposure_invalid_context_rejected():
+    pos = _make_remaining_position()
+    with pytest.raises(ValueError):
+        calculate_broker_position_remaining_stop_exposure_money(pos, Decimal("1.08000"), MonetaryContext(mode=QuantityMode.LEGACY_BASE_UNITS))
+    with pytest.raises(ValueError):
+        calculate_broker_remaining_stop_exposure_money([pos], Decimal("1.08000"), MonetaryContext(mode=QuantityMode.LEGACY_BASE_UNITS))
+
+
+def test_remaining_stop_exposure_missing_stop_loss_rejected():
+    pos = _make_remaining_position(stop_loss_price=None)
+    object.__setattr__(pos, "stop_loss_price", None)
+    with pytest.raises(ValueError, match="no recorded stop-loss"):
+        calculate_broker_position_remaining_stop_exposure_money(pos, Decimal("1.08000"), BROKER_CTX)
+
+
+def test_remaining_stop_exposure_invalid_position_state_rejected():
+    legacy = make_legacy_position()
+    with pytest.raises(ValueError):
+        calculate_broker_position_remaining_stop_exposure_money(legacy, Decimal("1.08000"), BROKER_CTX)
+    corrupted = _make_remaining_position()
+    object.__setattr__(corrupted, "volume_lots", Decimal("-1"))
+    with pytest.raises(ValueError):
+        calculate_broker_position_remaining_stop_exposure_money(corrupted, Decimal("1.08000"), BROKER_CTX)
+
+
+def test_remaining_stop_exposure_aggregate_empty_and_multiple():
+    assert calculate_broker_remaining_stop_exposure_money([], Decimal("1.08000"), BROKER_CTX) == Decimal("0")
+    p1 = _make_remaining_position(position_id=1, action="BUY", entry_price="1.08000", stop_loss_price="1.07900", volume_lots=Decimal("0.10"))
+    p2 = _make_remaining_position(position_id=2, action="SELL", entry_price="1.08000", stop_loss_price="1.08100", volume_lots=Decimal("0.10"))
+    beyond = _make_remaining_position(position_id=3, action="BUY", entry_price="1.08000", stop_loss_price="1.07900", volume_lots=Decimal("0.10"))
+    # mark 1.07950: p1 between => 5, p2 favorable => 15. Use separate beyond check.
+    total = calculate_broker_remaining_stop_exposure_money([p1, p2], Decimal("1.07950"), BROKER_CTX)
+    assert total == Decimal("20.00000")
+    # beyond-stop position contributes zero and must not reduce aggregate.
+    total_with_beyond = calculate_broker_remaining_stop_exposure_money([p1, p2, beyond], Decimal("1.07850"), BROKER_CTX)
+    # at 1.07850: p1 beyond =>0, p2 very favorable =>25, beyond beyond =>0
+    assert total_with_beyond == Decimal("25.00000")
+
+
+def test_remaining_stop_exposure_beyond_stop_does_not_reduce_aggregate():
+    normal = _make_remaining_position(position_id=1, action="BUY", entry_price="1.08000", stop_loss_price="1.07900", volume_lots=Decimal("0.10"))
+    beyond = _make_remaining_position(position_id=2, action="BUY", entry_price="1.08000", stop_loss_price="1.07900", volume_lots=Decimal("0.10"))
+    at_stop = calculate_broker_remaining_stop_exposure_money([normal], Decimal("1.07900"), BROKER_CTX)
+    with_beyond = calculate_broker_remaining_stop_exposure_money([normal, beyond], Decimal("1.07800"), BROKER_CTX)
+    # normal beyond stop =>0, beyond also 0
+    assert at_stop == Decimal("0")
+    assert with_beyond == Decimal("0")
+    # mixed: one between, one beyond stop at mark 1.07850
+    between = _make_remaining_position(position_id=3, action="BUY", entry_price="1.08000", stop_loss_price="1.07900", volume_lots=Decimal("0.10"))
+    mixed = calculate_broker_remaining_stop_exposure_money(
+        [between, beyond], Decimal("1.07850"), BROKER_CTX
+    )
+    only_between = calculate_broker_remaining_stop_exposure_money(
+        [between], Decimal("1.07850"), BROKER_CTX
+    )
+    assert only_between == Decimal("0")  # beyond stop itself clamps
+    assert mixed == Decimal("0")
+
+
+def test_remaining_stop_exposure_read_only_and_no_mutation():
+    pos = _make_remaining_position()
+    snap = (
+        pos.position_id, pos.action, pos.entry_price, pos.stop_loss_price, pos.quantity,
+        pos.quantity_mode, pos.volume_lots, pos.reference_entry_bid, pos.spread_at_entry,
+        pos.entry_commission_money, pos.exit_commission_money, pos.total_commission_money,
+        pos.commission_currency, pos.commission_basis, pos.commission_rate,
+    )
+    _ = calculate_broker_position_remaining_stop_exposure_money(pos, Decimal("1.07950"), BROKER_CTX)
+    _ = calculate_broker_remaining_stop_exposure_money([pos], Decimal("1.07950"), BROKER_CTX)
+    snap2 = (
+        pos.position_id, pos.action, pos.entry_price, pos.stop_loss_price, pos.quantity,
+        pos.quantity_mode, pos.volume_lots, pos.reference_entry_bid, pos.spread_at_entry,
+        pos.entry_commission_money, pos.exit_commission_money, pos.total_commission_money,
+        pos.commission_currency, pos.commission_basis, pos.commission_rate,
+    )
+    assert snap == snap2
+
+
+def test_remaining_stop_exposure_existing_full_open_risk_unchanged():
+    pos = _make_remaining_position(action="BUY", entry_price="1.08000", stop_loss_price="1.07900", volume_lots=Decimal("0.10"))
+    before = calculate_broker_open_risk_money([pos], BROKER_CTX)
+    _ = calculate_broker_position_remaining_stop_exposure_money(pos, Decimal("1.07950"), BROKER_CTX)
+    _ = calculate_broker_remaining_stop_exposure_money([pos], Decimal("1.07950"), BROKER_CTX)
+    after = calculate_broker_open_risk_money([pos], BROKER_CTX)
+    assert before == after == Decimal("10.00000")
+
+
+# ---- Stage 3.4.3d.4.1: optional remaining daily risk budget ----
+
+
+def test_remaining_daily_risk_budget_none_preserves_existing_behavior():
+    spec = make_spec()
+    kwargs = dict(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        open_positions=[],
+        daily_loss=Decimal("30"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+    )
+    base = calculate_position_size_lots(**kwargs)
+    with_none = calculate_position_size_lots(**kwargs, remaining_daily_risk_budget=None)
+    assert with_none == base
+
+
+def test_remaining_daily_risk_budget_limits_automatic_sizing():
+    spec = make_spec()
+    kwargs = dict(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),  # individual 50, total 100, daily 100
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+    )
+    base = calculate_position_size_lots(**kwargs)
+    limited = calculate_position_size_lots(**kwargs, remaining_daily_risk_budget=Decimal("20"))
+    assert base == Decimal("0.50")
+    assert limited == Decimal("0.20")
+
+
+def test_remaining_daily_risk_budget_not_reduced_by_daily_loss_or_full_open_risk_again():
+    spec = make_spec()
+    existing = make_broker_position(
+        position_id=1,
+        entry_price=1.20000,
+        stop_loss_price=1.19900,
+        volume_lots=Decimal("0.50"),
+    )  # full open risk = 50 USD
+    kwargs = dict(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),  # individual 50, total 100, legacy daily remaining 20
+        open_positions=[existing],
+        daily_loss=Decimal("30"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+    )
+    legacy = calculate_position_size_lots(**kwargs)
+    # Supplied budget is already remaining daily risk; do not subtract daily_loss or open risk again.
+    with_budget = calculate_position_size_lots(**kwargs, remaining_daily_risk_budget=Decimal("40"))
+    assert legacy == Decimal("0.20")
+    assert with_budget == Decimal("0.40")
+
+
+def test_remaining_daily_risk_budget_still_enforces_individual_and_total_open_risk():
+    spec = make_spec()
+    existing = make_broker_position(
+        position_id=1,
+        entry_price=1.20000,
+        stop_loss_price=1.19900,
+        volume_lots=Decimal("0.90"),
+    )  # open risk 90, remaining total-open 10
+    limited_by_total = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        open_positions=[existing],
+        daily_loss=Decimal("0"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+        remaining_daily_risk_budget=Decimal("50"),
+    )
+    assert limited_by_total == Decimal("0.10")
+
+    limited_by_individual = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+        remaining_daily_risk_budget=Decimal("80"),
+    )
+    assert limited_by_individual == Decimal("0.50")
+
+
+def test_remaining_daily_risk_budget_commission_aware_includes_entry_and_exit_once():
+    spec = make_spec()
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    lots = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+        commission_model=model,
+        account_currency="USD",
+        remaining_daily_risk_budget=Decimal("10.8"),
+    )
+    # price risk/lot=100, commission/lot=8, total/lot=108. 0.10 lots costs 10.8 exactly.
+    assert lots == Decimal("0.10")
+    _assert_commission_aware_candidate_within_budgets(
+        lots=lots,
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        starting_balance=Decimal("10000"),
+        spec=spec,
+        commission_model=model,
+    )
+
+
+@pytest.mark.parametrize("budget", [Decimal("0"), 0, 0.0])
+def test_remaining_daily_risk_budget_zero_rejects_positive_sizing(budget):
+    spec = make_spec()
+    lots = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+        remaining_daily_risk_budget=budget,
+    )
+    assert lots == Decimal("0")
+
+
+def test_remaining_daily_risk_budget_exact_boundary_accepted_and_below_rejected():
+    spec = make_spec()
+    exact = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+        remaining_daily_risk_budget=Decimal("10"),
+    )
+    below = calculate_position_size_lots(
+        entry_price=Decimal("1.10000"),
+        stop_loss_price=Decimal("1.09900"),
+        account_balance=Decimal("10000"),
+        open_positions=[],
+        daily_loss=Decimal("0"),
+        starting_balance=Decimal("10000"),
+        broker_spec=spec,
+        remaining_daily_risk_budget=Decimal("9.99"),
+    )
+    assert exact == Decimal("0.10")
+    assert below == Decimal("0.09")
+
+
+@pytest.mark.parametrize("bad_budget", [True, False, -1, Decimal("-0.01"), float("nan"), float("inf"), float("-inf"), "abc", [], {}])
+def test_remaining_daily_risk_budget_invalid_values_rejected(bad_budget):
+    spec = make_spec()
+    with pytest.raises(ValueError):
+        calculate_position_size_lots(
+            entry_price=Decimal("1.10000"),
+            stop_loss_price=Decimal("1.09900"),
+            account_balance=Decimal("10000"),
+            open_positions=[],
+            daily_loss=Decimal("0"),
+            starting_balance=Decimal("10000"),
+            broker_spec=spec,
+            remaining_daily_risk_budget=bad_budget,
+        )

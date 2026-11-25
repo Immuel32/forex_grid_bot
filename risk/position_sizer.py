@@ -9,12 +9,19 @@ from config.broker_spec import (
     is_volume_on_step,
     validate_volume_finite_and_positive,
 )
+from config.commission import (
+    CommissionModel,
+    calculate_entry_commission,
+    calculate_exit_commission,
+)
 from config.settings import INITIAL_BALANCE
 from portfolio.account_manager import Position
 from config.spread import SpreadModel
 from risk.monetary import (
     MonetaryContext,
     QuantityMode,
+    calculate_pnl_money,
+    calculate_spread_aware_pnl_money,
     calculate_spread_aware_trade_risk_money,
     calculate_trade_risk_money,
     validate_monetary_context,
@@ -213,6 +220,176 @@ def _calculate_open_risk_money_broker(
     return calculate_broker_open_risk_money(positions, ctx)
 
 
+def _validate_broker_remaining_stop_price(value, field_name: str) -> Decimal:
+    dec = _to_money_decimal(value, field_name)
+    if dec <= 0:
+        raise ValueError(f"{field_name} must be greater than zero.")
+    return dec
+
+
+def calculate_broker_position_remaining_stop_exposure_money(
+    position: Position,
+    current_price,
+    ctx: MonetaryContext,
+) -> Decimal:
+    """Calculate remaining stop-loss exposure for one broker position.
+
+    The daily equity drawdown already captures losses between entry and the
+    current market mark. Full entry-to-stop risk would double-count that loss.
+    This helper returns only the additional adverse exposure from the current
+    BID/reference mark to the stop-loss:
+
+        remaining_exposure = max(Decimal("0"),
+                                 gross_pnl_at_current_mark - gross_pnl_at_stop)
+
+    Estimated exit commission is the same reserved amount at the current mark
+    and at the stop, so it cancels from this difference. Entry/exit commission
+    are therefore not deducted here and commission accounting is unchanged.
+
+    Uses canonical volume_lots only. For spread-aware positions, BID reference
+    prices and SpreadModel(spread_at_entry) are used with existing BUY/SELL
+    effective-price conventions. Read-only; no position/account mutation.
+    """
+    if not isinstance(position, Position):
+        raise ValueError("Open position must be a Position.")
+
+    ctx = validate_monetary_context(ctx)
+    if ctx.mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError(
+            "calculate_broker_position_remaining_stop_exposure_money requires BROKER_LOTS_MT5 mode."
+        )
+
+    validate_broker_position_quantity_state(position)
+
+    if position.stop_loss_price is None:
+        raise ValueError(
+            f"Position {position.position_id} has no recorded stop-loss."
+        )
+
+    mark_dec = _validate_broker_remaining_stop_price(current_price, "current_price")
+    stop_dec = _validate_broker_remaining_stop_price(
+        position.stop_loss_price, "Stop-loss price"
+    )
+
+    reference_entry_bid = getattr(position, "reference_entry_bid", None)
+    spread_at_entry = getattr(position, "spread_at_entry", None)
+    has_spread_metadata = reference_entry_bid is not None and spread_at_entry is not None
+
+    # Enforce existing stop-direction validation before exposure calculation.
+    # P&L helpers do not validate stop direction; spread-aware risk helper does.
+    # No-spread trade-risk helper uses abs(distance), so enforce direction explicitly.
+    action_norm = str(getattr(position, "action", "")).upper()
+    if action_norm not in ("BUY", "SELL"):
+        raise ValueError("Action must be BUY or SELL.")
+
+    if has_spread_metadata:
+        spread_model = SpreadModel(spread_at_entry)
+        calculate_spread_aware_trade_risk_money(
+            action=action_norm,
+            entry_bid=reference_entry_bid,
+            stop_bid=stop_dec,
+            quantity=position.volume_lots,
+            ctx=ctx,
+            spread_model=spread_model,
+        )
+    else:
+        entry_dec = _validate_broker_remaining_stop_price(position.entry_price, "Entry price")
+        if action_norm == "BUY" and stop_dec >= entry_dec:
+            raise ValueError("BUY stop_loss_price must be below entry_price.")
+        if action_norm == "SELL" and stop_dec <= entry_dec:
+            raise ValueError("SELL stop_loss_price must be above entry_price.")
+        calculate_trade_risk_money(
+            entry_price=entry_dec,
+            stop_loss_price=stop_dec,
+            quantity=position.volume_lots,
+            ctx=ctx,
+        )
+
+    with localcontext() as decimal_ctx:
+        decimal_ctx.prec = 28
+        if has_spread_metadata:
+            gross_at_mark = calculate_spread_aware_pnl_money(
+                action=position.action,
+                entry_bid=reference_entry_bid,
+                exit_bid=mark_dec,
+                quantity=position.volume_lots,
+                ctx=ctx,
+                spread_model=SpreadModel(spread_at_entry),
+            )
+            gross_at_stop = calculate_spread_aware_pnl_money(
+                action=position.action,
+                entry_bid=reference_entry_bid,
+                exit_bid=stop_dec,
+                quantity=position.volume_lots,
+                ctx=ctx,
+                spread_model=SpreadModel(spread_at_entry),
+            )
+        else:
+            gross_at_mark = calculate_pnl_money(
+                action=position.action,
+                entry_price=position.entry_price,
+                exit_price=mark_dec,
+                quantity=position.volume_lots,
+                ctx=ctx,
+            )
+            gross_at_stop = calculate_pnl_money(
+                action=position.action,
+                entry_price=position.entry_price,
+                exit_price=stop_dec,
+                quantity=position.volume_lots,
+                ctx=ctx,
+            )
+
+        remaining = gross_at_mark - gross_at_stop
+        if not remaining.is_finite():
+            raise ValueError("Remaining stop exposure result must be finite.")
+        if remaining <= 0:
+            return Decimal("0")
+        return remaining
+
+
+def calculate_broker_remaining_stop_exposure_money(
+    positions: list[Position],
+    current_price,
+    ctx: MonetaryContext,
+) -> Decimal:
+    """Calculate total remaining stop-loss exposure across broker positions.
+
+    Sums per-position remaining stop exposure. A position whose current mark is
+    beyond its stop contributes zero (clamped) and never reduces aggregate
+    exposure. Read-only; does not mutate positions or account state.
+    """
+    ctx = validate_monetary_context(ctx)
+    if ctx.mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError(
+            "calculate_broker_remaining_stop_exposure_money requires BROKER_LOTS_MT5 mode."
+        )
+    if not isinstance(positions, list):
+        raise ValueError("positions must be a list.")
+
+    with localcontext() as decimal_ctx:
+        decimal_ctx.prec = 28
+        total = Decimal("0")
+        for position in positions:
+            total += calculate_broker_position_remaining_stop_exposure_money(
+                position, current_price, ctx
+            )
+
+    if not total.is_finite() or total < 0:
+        raise ValueError("Remaining stop exposure result must be finite and non-negative.")
+    return total
+
+
+def _validate_account_currency_code(account_currency: str | None) -> str:
+    """Validate and normalize an explicit 3-letter account currency code."""
+    if not isinstance(account_currency, str):
+        raise ValueError("account_currency must be a 3-letter alphabetic currency code.")
+    normalized = account_currency.strip().upper()
+    if len(normalized) != 3 or not normalized.isascii() or not normalized.isalpha():
+        raise ValueError("account_currency must be a 3-letter alphabetic currency code.")
+    return normalized
+
+
 def calculate_position_size_lots(
     entry_price: float | Decimal,
     stop_loss_price: float | Decimal,
@@ -224,6 +401,9 @@ def calculate_position_size_lots(
     monetary_context: MonetaryContext | None = None,
     action: str | None = None,
     spread_model: SpreadModel | None = None,
+    commission_model: CommissionModel | None = None,
+    account_currency: str | None = None,
+    remaining_daily_risk_budget: float | Decimal | None = None,
 ) -> Decimal:
     """Calculate the maximum broker lot size allowed by risk budgets.
 
@@ -235,6 +415,21 @@ def calculate_position_size_lots(
     For spread-aware sizing, `entry_price` and `stop_loss_price` are interpreted
     as BID reference prices and candidate risk uses
     `calculate_spread_aware_trade_risk_money()`.
+
+    Commission-aware sizing (Stage 3.4.3c.1, optional/backward-compatible):
+    when commission_model is provided, candidate cost is
+    price_risk(L) + entry_commission(L) + exit_commission(L) for lot size L.
+    No commission model preserves existing behavior exactly. Zero-rate models
+    have zero commission cost. For non-zero commission, account_currency must be
+    explicitly supplied and match commission_model.currency; no FX conversion or
+    symbol-profit-currency inference is performed.
+
+    Optional remaining_daily_risk_budget (Stage 3.4.3d.4.1):
+    when supplied, it is treated as the remaining daily risk available to the
+    proposed trade. The old daily-loss/starting-balance daily-limit path is not
+    applied to this supplied budget, and full current-open-risk is not
+    subtracted again from it. Individual and remaining total-open-risk limits
+    remain enforced.
     """
     if monetary_context is None:
         if broker_spec is None:
@@ -260,6 +455,14 @@ def calculate_position_size_lots(
     if daily_loss_dec < 0:
         raise ValueError("Daily loss cannot be negative.")
 
+    remaining_daily_risk_budget_dec = None
+    if remaining_daily_risk_budget is not None:
+        remaining_daily_risk_budget_dec = _to_money_decimal(
+            remaining_daily_risk_budget, "remaining_daily_risk_budget"
+        )
+        if remaining_daily_risk_budget_dec < 0:
+            raise ValueError("remaining_daily_risk_budget must be greater than or equal to zero.")
+
     if (action is None) != (spread_model is None):
         raise ValueError("action and spread_model must be supplied together for spread-aware sizing.")
 
@@ -277,6 +480,35 @@ def calculate_position_size_lots(
     stop_distance = abs(entry_dec - stop_dec)
     if stop_distance == 0:
         raise ValueError("Entry and stop-loss prices must be different.")
+
+    commission_aware = False
+    commission_cost_per_lot = Decimal("0")
+    if commission_model is not None:
+        if not isinstance(commission_model, CommissionModel):
+            raise ValueError("commission_model must be a CommissionModel.")
+        # Reconstruct/validate defensively (CommissionModel is immutable/frozen).
+        commission_model = CommissionModel(
+            rate=commission_model.rate,
+            currency=commission_model.currency,
+            basis=commission_model.basis,
+        )
+        if commission_model.rate > 0:
+            normalized_account_currency = _validate_account_currency_code(account_currency)
+            if commission_model.currency != normalized_account_currency:
+                raise ValueError("commission currency must match account currency.")
+            commission_aware = True
+            with localcontext() as commission_ctx:
+                commission_ctx.prec = 28
+                commission_cost_per_lot = (
+                    calculate_entry_commission(Decimal("1"), commission_model)
+                    + calculate_exit_commission(Decimal("1"), commission_model)
+                )
+            if not commission_cost_per_lot.is_finite() or commission_cost_per_lot < 0:
+                raise ValueError("commission cost must be a finite non-negative number.")
+        else:
+            # Zero-rate commission has no cost. Missing account currency is allowed.
+            commission_cost_per_lot = Decimal("0")
+            commission_aware = False
 
     positions = open_positions or []
 
@@ -307,7 +539,10 @@ def calculate_position_size_lots(
     current_open_risk = calculate_broker_open_risk_money(positions, monetary_context)
 
     remaining_open_risk = total_risk_limit - current_open_risk
-    remaining_daily_risk = max_daily_loss - daily_loss_dec - current_open_risk
+    if remaining_daily_risk_budget_dec is None:
+        remaining_daily_risk = max_daily_loss - daily_loss_dec - current_open_risk
+    else:
+        remaining_daily_risk = remaining_daily_risk_budget_dec
 
     with localcontext() as ctx:
         ctx.prec = 28
@@ -330,7 +565,11 @@ def calculate_position_size_lots(
         if risk_per_lot <= 0:
             return Decimal("0")
 
-        raw_lots = permitted_risk / risk_per_lot
+        total_risk_per_lot = risk_per_lot + commission_cost_per_lot
+        if total_risk_per_lot <= 0:
+            return Decimal("0")
+
+        raw_lots = permitted_risk / total_risk_per_lot
         floored_lots = floor_volume_to_step(raw_lots, spec)
 
     # Invalid/below-min floored result is a safe no-trade outcome.
@@ -378,10 +617,23 @@ def calculate_position_size_lots(
                 ctx=monetary_context,
             )
 
+        if commission_aware:
+            with localcontext() as commission_ctx:
+                commission_ctx.prec = 28
+                entry_commission = calculate_entry_commission(candidate, commission_model)
+                exit_commission = calculate_exit_commission(candidate, commission_model)
+                total_candidate_risk = trade_risk + entry_commission + exit_commission
+        else:
+            total_candidate_risk = trade_risk
+
         if (
-            trade_risk <= individual_risk_limit
-            and (current_open_risk + trade_risk) <= total_risk_limit
-            and (daily_loss_dec + current_open_risk + trade_risk) <= max_daily_loss
+            total_candidate_risk <= individual_risk_limit
+            and (current_open_risk + total_candidate_risk) <= total_risk_limit
+            and (
+                total_candidate_risk <= remaining_daily_risk_budget_dec
+                if remaining_daily_risk_budget_dec is not None
+                else (daily_loss_dec + current_open_risk + total_candidate_risk) <= max_daily_loss
+            )
         ):
             return candidate
 

@@ -10,7 +10,11 @@ from config.broker_spec import (
     is_volume_on_step,
     validate_volume_finite_and_positive,
 )
-from config.commission import CommissionModel
+from config.commission import (
+    CommissionModel,
+    calculate_entry_commission,
+    calculate_exit_commission,
+)
 from config.instrument import (
     EURUSD_SPEC,
     InstrumentSpec,
@@ -462,6 +466,7 @@ def place_simulated_broker_order(
     spread_model: SpreadModel | None = None,
     commission_model: CommissionModel | None = None,
     account_currency: str | None = None,
+    remaining_daily_risk_budget: Decimal | float | int | None = None,
 ) -> dict:
     """Validate a broker-aware simulated order request and create a broker record.
 
@@ -538,6 +543,24 @@ def place_simulated_broker_order(
     if not _is_finite_number(starting_balance) or starting_balance <= 0:
         return reject("invalid_starting_balance")
 
+    remaining_daily_risk_budget_dec = None
+    if remaining_daily_risk_budget is not None:
+        if isinstance(remaining_daily_risk_budget, bool) or not isinstance(
+            remaining_daily_risk_budget, (int, float, Decimal)
+        ):
+            return reject("invalid_remaining_daily_risk_budget")
+        if isinstance(remaining_daily_risk_budget, Decimal):
+            remaining_daily_risk_budget_dec = remaining_daily_risk_budget
+        else:
+            if not math.isfinite(remaining_daily_risk_budget):
+                return reject("invalid_remaining_daily_risk_budget")
+            remaining_daily_risk_budget_dec = Decimal(str(remaining_daily_risk_budget))
+        if (
+            not remaining_daily_risk_budget_dec.is_finite()
+            or remaining_daily_risk_budget_dec < 0
+        ):
+            return reject("invalid_remaining_daily_risk_budget")
+
     if not _is_finite_number(grid_spacing_pips) or grid_spacing_pips <= 0:
         return reject("invalid_grid_spacing")
 
@@ -556,10 +579,32 @@ def place_simulated_broker_order(
             return reject("invalid_account_currency")
     else:
         account_currency_norm = None
-    if commission_model is not None and commission_model.rate > 0 and account_currency_norm is None:
-        # Non-zero commission requires explicit account currency; do not infer
-        # from broker symbol profit currency.
-        return reject("missing_account_currency")
+
+    commission_aware = False
+    commission_currency_norm = None
+    if commission_model is not None:
+        try:
+            commission_model = CommissionModel(
+                rate=commission_model.rate,
+                currency=commission_model.currency,
+                basis=commission_model.basis,
+            )
+        except Exception:
+            return reject("invalid_commission_model")
+        commission_currency_norm = commission_model.currency
+        if account_currency_norm is not None and commission_currency_norm != account_currency_norm:
+            # Currency mismatch never creates monetary cost, but account/commission metadata
+            # must be consistent. Reject before mutation for all rates.
+            return reject("commission_currency_mismatch")
+        if commission_model.rate > 0:
+            if account_currency_norm is None:
+                # Non-zero commission requires explicit account currency; do not infer
+                # from broker symbol profit currency.
+                return reject("missing_account_currency")
+            commission_aware = True
+        else:
+            # Zero-rate commission has zero monetary cost. Missing account currency is allowed.
+            commission_aware = False
 
     # Explicit volume is validated strictly and never rounded/floored.
     # volume_lots=None means automatic sizing requested (not performed in this stage).
@@ -703,9 +748,10 @@ def place_simulated_broker_order(
     if level_occupied:
         return reject("occupied_level")
 
-    # Stage 3.2b.3b.3a: automatic broker-lot sizing integration.
+    # Stage 3.2b.3b.3a/3.4.3c.2: automatic broker-lot sizing integration.
     # volume_lots=None requests sizing from calculate_position_size_lots().
-    # Risk-approved explicit volume reuses the existing explicit-volume path.
+    # Commission-aware sizing is passed through to the sizer; explicit volume
+    # is validated below against the complete candidate cost.
     if volume_lots is None:
         try:
             with localcontext() as sizing_ctx:
@@ -722,6 +768,11 @@ def place_simulated_broker_order(
                 if spread_aware:
                     sizing_kwargs["action"] = normalized_action
                     sizing_kwargs["spread_model"] = spread_model
+                if commission_model is not None:
+                    sizing_kwargs["commission_model"] = commission_model
+                    sizing_kwargs["account_currency"] = account_currency_norm
+                if remaining_daily_risk_budget_dec is not None:
+                    sizing_kwargs["remaining_daily_risk_budget"] = remaining_daily_risk_budget_dec
                 sized_volume = calculate_position_size_lots(**sizing_kwargs)
         except (ValueError, TypeError):
             # Expected sizing/input/state validation failure from sizer or its
@@ -762,7 +813,7 @@ def place_simulated_broker_order(
 
         try:
             if spread_aware:
-                proposed_risk = calculate_spread_aware_trade_risk_money(
+                proposed_price_risk = calculate_spread_aware_trade_risk_money(
                     action=normalized_action,
                     entry_bid=reference_entry_bid_dec,
                     stop_bid=stop_loss_dec,
@@ -771,7 +822,7 @@ def place_simulated_broker_order(
                     spread_model=spread_model,
                 )
             else:
-                proposed_risk = calculate_trade_risk_money(
+                proposed_price_risk = calculate_trade_risk_money(
                     execution_price_dec,
                     stop_loss_dec,
                     record_volume,
@@ -781,19 +832,33 @@ def place_simulated_broker_order(
                 account.open_positions,
                 monetary_context,
             )
+
+            if commission_aware:
+                entry_commission = calculate_entry_commission(record_volume, commission_model)
+                exit_commission = calculate_exit_commission(record_volume, commission_model)
+                proposed_total_risk = proposed_price_risk + entry_commission + exit_commission
+            else:
+                proposed_total_risk = proposed_price_risk
         except Exception:
             return reject("invalid_risk_state")
 
-        if not proposed_risk.is_finite() or proposed_risk < 0:
+        if not proposed_price_risk.is_finite() or proposed_price_risk < 0:
             return reject("invalid_risk_state")
         if not current_open_risk.is_finite() or current_open_risk < 0:
             return reject("invalid_risk_state")
+        if not proposed_total_risk.is_finite() or proposed_total_risk < 0:
+            return reject("invalid_risk_state")
 
-        if proposed_risk > individual_limit:
+        # Commission-aware validation is pre-mutation only. Actual entry commission
+        # deduction remains in open_broker_position's atomic account-opening path.
+        if proposed_total_risk > individual_limit:
             return reject("per_trade_risk_exceeded")
-        if (current_open_risk + proposed_risk) > total_limit:
+        if (current_open_risk + proposed_total_risk) > total_limit:
             return reject("total_open_risk_exceeded")
-        if (daily_loss_dec + current_open_risk + proposed_risk) > daily_limit:
+        if remaining_daily_risk_budget_dec is not None:
+            if proposed_total_risk > remaining_daily_risk_budget_dec:
+                return reject("daily_loss_exceeded")
+        elif (daily_loss_dec + current_open_risk + proposed_total_risk) > daily_limit:
             return reject("daily_loss_exceeded")
 
     # Risk-approved explicit request: open broker position, then record order.

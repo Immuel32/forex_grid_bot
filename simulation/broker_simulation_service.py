@@ -1,15 +1,24 @@
 import math
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 
 from config.broker_spec import BrokerSymbolSpec
+from config.commission import CommissionModel
 from config.instrument import EURUSD_SPEC, InstrumentSpec
 from config.quantity import QuantityMode
-from config.settings import INITIAL_BALANCE
+from config.settings import INITIAL_BALANCE, MAX_DAILY_LOSS_PERCENT
 from config.spread import SpreadModel
 from execution.order_manager import place_simulated_broker_order, simulated_broker_orders
 from market.data_service import load_market_data
-from portfolio.account_manager import create_account
-from risk.monetary import MonetaryContext, validate_monetary_context
+from portfolio.account_manager import (
+    _validate_account_balance_decimal,
+    _validate_account_currency,
+    calculate_broker_liquidation_equity_money,
+    create_account,
+)
+from risk.monetary import MonetaryContext, QuantityMode as MonetaryQuantityMode, validate_monetary_context
+from risk.position_sizer import calculate_broker_remaining_stop_exposure_money
 from strategy.grid_strategy import (
     GridSettings,
     calculate_grid_levels,
@@ -17,6 +26,16 @@ from strategy.grid_strategy import (
     is_level_touched,
 )
 from backtesting.backtest_engine import calculate_exit_prices, manage_broker_position_exit
+
+
+@dataclass(frozen=True)
+class _DailyLiquidationSnapshotState:
+    day_key: date
+    day_start_equity: Decimal
+
+
+class _BrokerSimulationDailyRiskError(ValueError):
+    """Fail-closed daily-risk budget calculation error for new entries."""
 
 
 def _normalize_to_tick_decimal(value, instrument: InstrumentSpec) -> Decimal:
@@ -35,6 +54,130 @@ def _normalize_to_tick_decimal(value, instrument: InstrumentSpec) -> Decimal:
     return normalized
 
 
+def _validate_utc_candle_day_key(candle_time) -> date:
+    if not isinstance(candle_time, datetime):
+        raise ValueError("Candle time must be a UTC-aware datetime.")
+    if candle_time.tzinfo is None or candle_time.utcoffset() != timezone.utc.utcoffset(None):
+        raise ValueError("Candle time must be UTC-aware.")
+    return candle_time.date()
+
+
+def _validate_boundary_bid_open(value) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ValueError("Candle open must be a finite positive number.")
+    if isinstance(value, Decimal):
+        dec = value
+    else:
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("Candle open must be a finite positive number.")
+        dec = Decimal(str(value))
+    if not dec.is_finite() or dec <= 0:
+        raise ValueError("Candle open must be a finite positive number.")
+    return dec
+
+
+def _calculate_daily_snapshot_liquidation_equity(
+    account, boundary_bid_open, monetary_context: MonetaryContext
+) -> Decimal:
+    open_positions = getattr(account, "open_positions", None)
+    if not isinstance(open_positions, list):
+        raise ValueError("Account open_positions must be a list.")
+    if len(open_positions) == 0:
+        # No open positions: liquidation equity equals balance. Do not call the
+        # broker liquidation helper because it requires an established
+        # BROKER_LOTS_MT5 account mode, and the first snapshot may occur before
+        # the first broker position is opened.
+        return _validate_account_balance_decimal(account)
+
+    equity = calculate_broker_liquidation_equity_money(
+        account, boundary_bid_open, monetary_context
+    )
+    if not isinstance(equity, Decimal) or not equity.is_finite():
+        raise ValueError("Liquidation equity result must be finite.")
+    return equity
+
+
+def _resolve_broker_entry_daily_risk_budget(
+    *,
+    account,
+    boundary_bid_open,
+    monetary_context: MonetaryContext,
+    daily_snapshot: _DailyLiquidationSnapshotState,
+) -> Decimal | None:
+    """Compute remaining daily risk budget for new broker entries.
+
+    Fail-closed: invalid snapshot/state/mark/metadata returns None and caller
+    must block new entries for that candle. Does not mutate account state.
+    Negative budgets are returned as computed Decimal and must be blocked by the
+    caller (never passed to order manager APIs that reject negatives).
+    Unexpected programming/internal errors propagate.
+    """
+    try:
+        if not isinstance(daily_snapshot, _DailyLiquidationSnapshotState):
+            raise _BrokerSimulationDailyRiskError("Invalid daily liquidation snapshot state.")
+        if not isinstance(daily_snapshot.day_key, date):
+            raise _BrokerSimulationDailyRiskError("Invalid daily liquidation snapshot day key.")
+        if not isinstance(daily_snapshot.day_start_equity, Decimal) or not daily_snapshot.day_start_equity.is_finite():
+            raise _BrokerSimulationDailyRiskError("Invalid daily liquidation snapshot equity.")
+
+        boundary_bid_open_dec = _validate_boundary_bid_open(boundary_bid_open)
+        monetary_context = validate_monetary_context(monetary_context)
+        if monetary_context.mode is not MonetaryQuantityMode.BROKER_LOTS_MT5:
+            raise _BrokerSimulationDailyRiskError("Broker simulation requires BROKER_LOTS_MT5 monetary context.")
+
+        open_positions = getattr(account, "open_positions", None)
+        if not isinstance(open_positions, list):
+            raise _BrokerSimulationDailyRiskError("Account open_positions must be a list.")
+
+        for position in open_positions:
+            if getattr(position, "quantity_mode", None) is not QuantityMode.BROKER_LOTS_MT5:
+                raise _BrokerSimulationDailyRiskError("Broker simulation requires BROKER_LOTS_MT5 positions only.")
+
+        liquidation_equity = _calculate_daily_snapshot_liquidation_equity(
+            account, boundary_bid_open_dec, monetary_context
+        )
+        if not isinstance(liquidation_equity, Decimal) or not liquidation_equity.is_finite():
+            raise _BrokerSimulationDailyRiskError("Invalid liquidation equity.")
+
+        with localcontext() as decimal_ctx:
+            decimal_ctx.prec = 28
+            day_start_equity = daily_snapshot.day_start_equity
+            daily_drawdown = day_start_equity - liquidation_equity
+            if not daily_drawdown.is_finite():
+                raise _BrokerSimulationDailyRiskError("Invalid daily drawdown.")
+            daily_drawdown = max(Decimal("0"), daily_drawdown)
+
+            daily_loss_limit = (
+                day_start_equity * Decimal(str(MAX_DAILY_LOSS_PERCENT)) / Decimal("100")
+            )
+            if not daily_loss_limit.is_finite() or daily_loss_limit < 0:
+                raise _BrokerSimulationDailyRiskError("Invalid daily loss limit.")
+
+            if len(open_positions) == 0:
+                remaining_stop_exposure = Decimal("0")
+            else:
+                # Uses canonical volume_lots/BID reference semantics; validates stop
+                # direction/metadata and fails closed on corrupted commission/position state.
+                remaining_stop_exposure = calculate_broker_remaining_stop_exposure_money(
+                    open_positions,
+                    boundary_bid_open_dec,
+                    monetary_context,
+                )
+            if not isinstance(remaining_stop_exposure, Decimal) or not remaining_stop_exposure.is_finite() or remaining_stop_exposure < 0:
+                raise _BrokerSimulationDailyRiskError("Invalid remaining stop exposure.")
+
+            remaining_daily_risk_budget = daily_loss_limit - daily_drawdown - remaining_stop_exposure
+            if not remaining_daily_risk_budget.is_finite():
+                raise _BrokerSimulationDailyRiskError("Invalid remaining daily risk budget.")
+            return remaining_daily_risk_budget
+    except (_BrokerSimulationDailyRiskError, ValueError, TypeError, ArithmeticError, InvalidOperation):
+        # Fail-closed for new entries only on expected validation/data/corruption
+        # or arithmetic-conversion issues. Do not silently fall back to the old
+        # gross-realized daily-loss gate. Unexpected programming/internal errors
+        # propagate so they are visible during development/verification.
+        return None
+
+
 def _validate_broker_simulation_inputs(
     *,
     volume_lots,
@@ -42,6 +185,8 @@ def _validate_broker_simulation_inputs(
     initial_balance,
     broker_spec,
     monetary_context,
+    commission_model,
+    account_currency,
 ):
     if not isinstance(broker_spec, BrokerSymbolSpec):
         raise ValueError("broker_spec must be a BrokerSymbolSpec.")
@@ -100,7 +245,31 @@ def _validate_broker_simulation_inputs(
     if initial_balance <= 0:
         raise ValueError("Initial balance must be greater than zero.")
 
-    return monetary_context, daily_loss_dec
+    normalized_account_currency = _validate_account_currency(account_currency)
+
+    validated_commission_model = None
+    if commission_model is not None:
+        if not isinstance(commission_model, CommissionModel):
+            raise ValueError("commission_model must be a CommissionModel.")
+        validated_commission_model = CommissionModel(
+            rate=commission_model.rate,
+            currency=commission_model.currency,
+            basis=commission_model.basis,
+        )
+        if (
+            normalized_account_currency is not None
+            and validated_commission_model.currency != normalized_account_currency
+        ):
+            # Metadata consistency rule: mismatch never creates monetary cost, but
+            # explicit account/currency metadata must be consistent before mutation.
+            raise ValueError("commission currency must match account currency.")
+        if (
+            validated_commission_model.rate > 0
+            and normalized_account_currency is None
+        ):
+            raise ValueError("account_currency is required for non-zero commission.")
+
+    return monetary_context, daily_loss_dec, validated_commission_model, normalized_account_currency
 
 
 def run_broker_simulation(
@@ -113,6 +282,8 @@ def run_broker_simulation(
     instrument: InstrumentSpec = EURUSD_SPEC,
     grid_settings: GridSettings | None = None,
     spread: Decimal | float | str | None = None,
+    commission_model: CommissionModel | None = None,
+    account_currency: str | None = None,
 ) -> dict:
     """Run a broker-aware grid simulation for BROKER_LOTS_MT5 positions.
 
@@ -122,13 +293,39 @@ def run_broker_simulation(
     `spread` is an optional fixed Decimal/price-unit spread (BID->ASK). When
     provided, execution and risk use spread-aware semantics while grid levels,
     signals, TP grid references, and SL triggers remain BID-based.
+
+    `commission_model` and `account_currency` are optional and backward-compatible.
+    When supplied, they are validated and propagated through the real broker order
+    lifecycle; non-zero commission requires explicit account currency and matching
+    commission currency before any account/position mutation.
+
+    Compatibility/semantics (Stage 3.4.3d.4.x):
+    - `daily_loss` is accepted for API compatibility and input validation, but it
+      does NOT drive the broker daily-risk entry gate. The gate uses the
+      liquidation-equity/remaining-stop-exposure budget computed per candle.
+    - `signals` contains detected strategy entry candidates that passed local
+      candidate/protection checks; it is not a count of successfully submitted
+      broker orders. Budget-gated or rejected candidates may appear in `signals`
+      without a corresponding SIMULATED broker order.
+    - Daily-risk budget is computed post-rollover, post-exit, pre-entry using the
+      current candle BID open: DD=max(0, DS-LE), DL=DS*MAX_DAILY_LOSS_PERCENT/100,
+      RSE=calculate_broker_remaining_stop_exposure_money(...),
+      remaining_daily_risk_budget=DL-DD-RSE. Negative budgets block new entries;
+      invalid expected runtime/data inputs fail closed for entries only.
     """
-    monetary_context, daily_loss_dec = _validate_broker_simulation_inputs(
+    (
+        monetary_context,
+        daily_loss_dec,
+        commission_model,
+        normalized_account_currency,
+    ) = _validate_broker_simulation_inputs(
         volume_lots=volume_lots,
         daily_loss=daily_loss,
         initial_balance=initial_balance,
         broker_spec=broker_spec,
         monetary_context=monetary_context,
+        commission_model=commission_model,
+        account_currency=account_currency,
     )
 
     if not isinstance(instrument, InstrumentSpec):
@@ -152,7 +349,10 @@ def run_broker_simulation(
     if len(data) < 2:
         raise ValueError("At least two candles are required.")
 
-    account = create_account(initial_balance)
+    account = create_account(
+        initial_balance,
+        account_currency=normalized_account_currency,
+    )
 
     first_price = float(data.iloc[0]["close"])
     grid_levels = calculate_grid_levels(
@@ -164,11 +364,32 @@ def run_broker_simulation(
     starting_broker_order_count = len(simulated_broker_orders)
     signals_found = []
     exits_found = []
-    current_daily_loss = max(Decimal("0"), daily_loss_dec)
+    # Legacy gross-realized daily-loss tracking is intentionally not used as the
+    # broker simulation entry gate in Stage 3.4.3d.4.2. The new gate uses
+    # liquidation-equity drawdown + remaining stop exposure budgets.
+    first_row = data.iloc[0]
+    first_day_key = _validate_utc_candle_day_key(first_row["time"])
+    first_boundary_bid_open = _validate_boundary_bid_open(first_row["open"])
+    daily_snapshot = _DailyLiquidationSnapshotState(
+        day_key=first_day_key,
+        day_start_equity=_calculate_daily_snapshot_liquidation_equity(
+            account, first_boundary_bid_open, monetary_context
+        ),
+    )
 
     for index in range(1, len(data)):
         previous_row = data.iloc[index - 1]
         candle = data.iloc[index]
+
+        candle_day_key = _validate_utc_candle_day_key(candle["time"])
+        if candle_day_key != daily_snapshot.day_key:
+            boundary_bid_open = _validate_boundary_bid_open(candle["open"])
+            daily_snapshot = _DailyLiquidationSnapshotState(
+                day_key=candle_day_key,
+                day_start_equity=_calculate_daily_snapshot_liquidation_equity(
+                    account, boundary_bid_open, monetary_context
+                ),
+            )
 
         previous_candle = {
             "open": float(previous_row["open"]),
@@ -225,7 +446,6 @@ def run_broker_simulation(
                     _normalize_to_tick_decimal(closed_ref_bid, instrument)
                 )
                 exits_found.append({**exit_result, "time": candle_time})
-                current_daily_loss = max(Decimal("0"), current_daily_loss - exit_result["pnl_money"])
 
         # 2. Entry candidate generation using conservative OHLC model.
         candidate = get_ohlc_touch_candidate(
@@ -261,23 +481,48 @@ def run_broker_simulation(
         if candidate_level_n in closed_levels_this_candle:
             continue
 
-        # 4. Submit broker order.
+        # 4. Signal candidate before daily budget gate. Budget gate may block
+        # submission (fail-closed) but must not prevent exit processing.
         signals_found.append(
             {"action": candidate_action, "price": candidate_price, "time": candle_time}
         )
+
+        # 5. Stage 3.4.3d.4.2: daily liquidation-equity + remaining stop-exposure gate.
+        # Uses current candle BID open (post-rollover, post-exit, pre-entry).
+        # Do not use close; do not reuse old gross-realized daily-loss gate.
+        boundary_bid_open_for_budget = _validate_boundary_bid_open(candle["open"])
+        remaining_daily_risk_budget = _resolve_broker_entry_daily_risk_budget(
+            account=account,
+            boundary_bid_open=boundary_bid_open_for_budget,
+            monetary_context=monetary_context,
+            daily_snapshot=daily_snapshot,
+        )
+        if remaining_daily_risk_budget is None:
+            continue
+        if remaining_daily_risk_budget < 0:
+            # Negative budget blocks new entries safely. Do not pass negative to
+            # order manager (its validator rejects negatives as invalid input).
+            continue
+
+        # 6. Submit broker order.
         order_kwargs = dict(
             action=candidate_action,
             price=candidate_price,
             account=account,
             broker_spec=broker_spec,
             volume_lots=volume_lots,
-            daily_loss=current_daily_loss,
+            daily_loss=Decimal("0"),
             starting_balance=initial_balance,
             instrument=instrument,
             grid_spacing_pips=grid_settings.grid_spacing_pips,
+            remaining_daily_risk_budget=remaining_daily_risk_budget,
         )
         if spread_dec is not None:
             order_kwargs["spread_model"] = SpreadModel(spread_dec)
+        if commission_model is not None:
+            order_kwargs["commission_model"] = commission_model
+        if normalized_account_currency is not None:
+            order_kwargs["account_currency"] = normalized_account_currency
         place_simulated_broker_order(**order_kwargs)
 
     broker_orders = simulated_broker_orders[starting_broker_order_count:]

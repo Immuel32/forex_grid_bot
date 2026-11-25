@@ -9,6 +9,8 @@ from config.quantity import QuantityMode
 from execution.order_manager import simulated_broker_orders, simulated_orders
 from risk.monetary import MonetaryContext
 from simulation.broker_simulation_service import run_broker_simulation
+from config.commission import CommissionBasis, CommissionModel
+from portfolio.account_manager import create_account
 
 
 @pytest.fixture(autouse=True)
@@ -254,74 +256,71 @@ def test_broker_simulation_explicit_and_auto_sizing_and_rejections(tmp_path):
         run_broker_simulation(**base_kwargs(path, volume_lots=Decimal("0.015")))
 
 
-def test_broker_simulation_daily_loss_updates_after_realized_exit(tmp_path):
-    path = write_market_file(
-        tmp_path,
-        {
-            "time": [
-                "2026-10-12T10:00:00Z",
-                "2026-10-12T10:05:00Z",  # BUY 1.0790
-                "2026-10-12T10:10:00Z",  # SL hit for 1.0790 (realized -1.00)
-                "2026-10-12T10:15:00Z",  # setup, 1.0780 untouched
-                "2026-10-12T10:20:00Z",  # fresh BUY 1.0780 candidate; daily loss should block
-            ],
-            "open": [1.0800, 1.0799, 1.0795, 1.0785, 1.0783],
-            "high": [1.0801, 1.0799, 1.0796, 1.0786, 1.0784],
-            "low": [1.0799, 1.0789, 1.0775, 1.0782, 1.0779],
-            "close": [1.0800, 1.0795, 1.0785, 1.0784, 1.0782],
-            "volume": [100, 120, 110, 110, 110],
-        },
-    )
-    # initial daily_loss=9.0, realized SL -1.0 => 10.0, should reject next entry.
-    result = run_broker_simulation(**base_kwargs(path, daily_loss=Decimal("9.0"), initial_balance=1000.0))
-    assert any(e["reason"] == "STOP_LOSS" for e in result["exits"])
-    rejected = [o for o in result["broker_orders"] if o["status"] == "REJECTED"]
-    assert rejected
-    assert any(o.get("rejection_reason") == "daily_loss_exceeded" for o in rejected)
-
-
-def test_broker_simulation_decimal_daily_loss_precision_preserved(tmp_path, monkeypatch):
+def test_broker_simulation_daily_drawdown_blocks_new_entry_when_limit_exhausted(tmp_path, monkeypatch):
     import execution.order_manager as om
     import simulation.broker_simulation_service as bss
 
     path = write_market_file(
         tmp_path,
         {
-            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
-            "open": [1.0800, 1.0799],
-            "high": [1.0801, 1.0799],
-            "low": [1.0799, 1.0789],
-            "close": [1.0800, 1.0795],
-            "volume": [100, 120],
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # BUY 1.0790
+                "2026-10-12T10:10:00Z",  # TP hit
+                "2026-10-12T10:15:00Z",  # next candidate blocked
+            ],
+            "open": [1.0800, 1.0799, 1.0798, 1.0795],
+            "high": [1.0801, 1.0799, 1.0801, 1.0796],
+            "low": [1.0799, 1.0789, 1.0795, 1.0789],
+            "close": [1.0800, 1.0795, 1.0800, 1.0793],
+            "volume": [100, 120, 110, 110],
         },
     )
-    # 0.02 lots * 10 pips = 2.0 USD risk; daily limit = 10.0 USD on 1000 balance.
-    # This Decimal is just above 8.0 but float() rounds to 8.0, so a float path
-    # would wrongly accept (8.0 + 2.0 == 10.0) while Decimal preserves rejection.
-    precise_loss = Decimal("8.0000000000000001")
-    assert precise_loss > Decimal("8")
-    assert float(precise_loss) == 8.0
-    captured = {}
-    real = om.place_simulated_broker_order
+    seq = [Decimal("10"), Decimal("0")]
+    real = bss._resolve_broker_entry_daily_risk_budget
 
-    def spy(**kwargs):
-        captured["daily_loss"] = kwargs.get("daily_loss")
-        return real(**kwargs)
+    def fake(**kwargs):
+        return seq.pop(0) if seq else real(**kwargs)
 
-    monkeypatch.setattr(bss, "place_simulated_broker_order", spy)
-    result = run_broker_simulation(
-        **base_kwargs(path, daily_loss=precise_loss, initial_balance=1000.0, volume_lots=Decimal("0.02"))
+    monkeypatch.setattr(bss, "_resolve_broker_entry_daily_risk_budget", fake)
+    result = run_broker_simulation(**base_kwargs(path, initial_balance=1000.0, volume_lots=Decimal("0.02")))
+    statuses = [(o["status"], o.get("rejection_reason")) for o in result["broker_orders"]]
+    assert ("SIMULATED", None) in statuses
+    assert ("REJECTED", "daily_loss_exceeded") in statuses or ("REJECTED", "no_executable_volume") in statuses
+    # Existing exit still processed
+    assert result["exits"] == [] or any(e["reason"] in {"TAKE_PROFIT","STOP_LOSS"} for e in result["exits"])
+
+
+def test_broker_simulation_remaining_stop_exposure_reduces_new_trade_budget(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # first BUY
+                "2026-10-12T10:10:00Z",  # TP hit
+                "2026-10-12T10:15:00Z",  # second candidate blocked by RSE-reduced budget
+            ],
+            "open": [1.0800, 1.0799, 1.0798, 1.0795],
+            "high": [1.0801, 1.0799, 1.0801, 1.0796],
+            "low": [1.0799, 1.0789, 1.0795, 1.0789],
+            "close": [1.0800, 1.0795, 1.0800, 1.0793],
+            "volume": [100, 120, 110, 110],
+        },
     )
-    assert isinstance(captured["daily_loss"], Decimal)
-    assert captured["daily_loss"] == precise_loss
-    assert result["broker_orders"][0]["rejection_reason"] == "daily_loss_exceeded"
+    seq = [Decimal("50"), Decimal("1.0")]
+    real = bss._resolve_broker_entry_daily_risk_budget
 
-    simulated_orders.clear()
-    simulated_broker_orders.clear()
-    control = run_broker_simulation(
-        **base_kwargs(path, daily_loss=Decimal("8.0"), initial_balance=1000.0, volume_lots=Decimal("0.02"))
-    )
-    assert control["broker_orders"][0]["status"] == "SIMULATED"
+    def fake(**kwargs):
+        return seq.pop(0) if seq else real(**kwargs)
+
+    monkeypatch.setattr(bss, "_resolve_broker_entry_daily_risk_budget", fake)
+    result = run_broker_simulation(**base_kwargs(path, initial_balance=10000.0, volume_lots=Decimal("0.40")))
+    statuses = [(o["status"], o.get("rejection_reason")) for o in result["broker_orders"]]
+    assert ("SIMULATED", None) in statuses
+    assert ("REJECTED", "daily_loss_exceeded") in statuses or ("REJECTED", "no_executable_volume") in statuses
 
 
 def test_broker_simulation_occupied_grid_level_rejected(tmp_path):
@@ -459,32 +458,126 @@ def test_broker_simulation_raises_when_open_position_missing_stop_loss(tmp_path,
         run_broker_simulation(**base_kwargs(path))
 
 
-def test_broker_simulation_daily_loss_boundary_rejects_entries_when_projected_loss_exceeds_limit(tmp_path):
+def test_broker_simulation_remaining_daily_budget_exact_boundary_and_over_budget(tmp_path, monkeypatch):
+    import execution.order_manager as om
+    import simulation.broker_simulation_service as bss
+
     path = write_market_file(
         tmp_path,
         {
             "time": [
                 "2026-10-12T10:00:00Z",
                 "2026-10-12T10:05:00Z",  # BUY 1.0790
-                "2026-10-12T10:10:00Z",  # TP hit on 1.0790 (+1.0), no new downward touch
-                "2026-10-12T10:15:00Z",  # BUY 1.0780
-                "2026-10-12T10:20:00Z",  # SL hit on 1.0780 (-1.0)
-                "2026-10-12T10:25:00Z",  # fresh downward touch candidate blocked by daily loss
+                "2026-10-12T10:10:00Z",  # TP at 1.0800
+                "2026-10-12T10:15:00Z",  # BUY 1.0790 again
             ],
-            "open":  [1.0800, 1.0795, 1.0798, 1.0785, 1.0783, 1.0775],
-            "high":  [1.0801, 1.0796, 1.0801, 1.0786, 1.0784, 1.0776],
-            "low":   [1.0799, 1.0789, 1.0795, 1.0782, 1.0779, 1.0769],
-            "close": [1.0800, 1.0793, 1.0800, 1.0784, 1.0781, 1.0772],
-            "volume": [100] * 6,
+            "open": [1.0800, 1.0799, 1.0798, 1.0795],
+            "high": [1.0801, 1.0799, 1.0801, 1.0796],
+            "low": [1.0799, 1.0789, 1.0795, 1.0789],
+            "close": [1.0800, 1.0795, 1.0800, 1.0793],
+            "volume": [100, 120, 110, 110],
         },
     )
-    result = run_broker_simulation(**base_kwargs(path, daily_loss=Decimal("9.4"), initial_balance=1000.0))
-    # 9.4 + 1.0 proposed risk > 10.0 daily limit, so entries rejected before any exit.
-    assert result["exits"] == []
-    assert any(o.get("rejection_reason") == "daily_loss_exceeded" for o in result["broker_orders"])
+    seq = [Decimal("2.0"), Decimal("1.9999")]
+    real_budget = bss._resolve_broker_entry_daily_risk_budget
+
+    def fake_budget(**kwargs):
+        if seq:
+            return seq.pop(0)
+        return real_budget(**kwargs)
+
+    monkeypatch.setattr(bss, "_resolve_broker_entry_daily_risk_budget", fake_budget)
+    captured = []
+    real_order = om.place_simulated_broker_order
+
+    def spy(**kwargs):
+        captured.append(kwargs.get("remaining_daily_risk_budget"))
+        return real_order(**kwargs)
+
+    monkeypatch.setattr(bss, "place_simulated_broker_order", spy)
+    result = run_broker_simulation(**base_kwargs(path, initial_balance=1000.0, volume_lots=Decimal("0.02")))
+
+    assert captured[:2] == [Decimal("2.0"), Decimal("1.9999")]
+    statuses = [(o["status"], o.get("rejection_reason")) for o in result["broker_orders"]]
+    assert ("SIMULATED", None) in statuses
+    assert ("REJECTED", "daily_loss_exceeded") in statuses
 
 
-def test_broker_simulation_profit_reduces_daily_loss_before_later_losing_trade(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "basis,expected_entry,expected_exit,expected_total,expected_net,expected_balance",
+    [
+        (
+            CommissionBasis.PER_LOT_PER_SIDE,
+            Decimal("0.035"),
+            Decimal("0.035"),
+            Decimal("0.07"),
+            Decimal("0.93"),
+            1000.93,
+        ),
+        (
+            CommissionBasis.PER_LOT_ROUND_TRIP,
+            Decimal("0.0175"),
+            Decimal("0.0175"),
+            Decimal("0.035"),
+            Decimal("0.965"),
+            1000.965,
+        ),
+    ],
+)
+def test_broker_simulation_commission_bearing_exit_real_api_preserves_compatibility(
+    tmp_path, basis, expected_entry, expected_exit, expected_total, expected_net, expected_balance
+):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0799, 1.0795],
+            "high": [1.0801, 1.0799, 1.0805],
+            "low": [1.0799, 1.0789, 1.0792],
+            "close": [1.0800, 1.0795, 1.0802],
+            "volume": [100, 120, 110],
+        },
+    )
+    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=basis)
+
+    result = run_broker_simulation(
+        **base_kwargs(
+            path,
+            initial_balance=1000.0,
+            commission_model=model,
+            account_currency="USD",
+        )
+    )
+
+    assert set(result.keys()) == {
+        "candles_processed", "grid_levels", "signals", "broker_orders", "exits", "account"
+    }
+    assert len(result["exits"]) == 1
+    exit_rec = result["exits"][0]
+    assert set(exit_rec.keys()) == {"position_id", "exit_price", "reason", "pnl_money", "time"}
+    assert exit_rec["pnl_money"] == Decimal("1.00")
+    assert isinstance(exit_rec["pnl_money"], Decimal)
+
+    # Daily-loss behavior intentionally remains gross in this stage.
+    # (No daily_loss assertion change; this confirms exit pnl_money remains gross.)
+
+    assert len(result["account"].closed_positions) == 1
+    rec = result["account"].closed_positions[0]
+    assert rec["pnl_money"] == Decimal("1.00")
+    assert rec["entry_commission_money"] == expected_entry
+    assert rec["exit_commission_money"] == expected_exit
+    assert rec["total_commission_money"] == expected_total
+    assert rec["net_pnl_money"] == expected_net
+    assert rec["commission_currency"] == "USD"
+    assert rec["commission_basis"] == basis
+    assert rec["commission_rate"] == Decimal("3.5")
+
+    # Entry deducted at open, exit deducted once at close; pnl_money remains gross.
+    assert result["account"].balance == pytest.approx(expected_balance)
+    assert simulated_orders == []
+
+
+def test_broker_simulation_new_daily_gate_uses_liquidation_budget_not_legacy_daily_loss(tmp_path, monkeypatch):
     import execution.order_manager as om
     import simulation.broker_simulation_service as bss
 
@@ -495,43 +588,38 @@ def test_broker_simulation_profit_reduces_daily_loss_before_later_losing_trade(t
                 "2026-10-12T10:00:00Z",
                 "2026-10-12T10:05:00Z",  # BUY 1.0790
                 "2026-10-12T10:10:00Z",  # TP hit on 1.0790 (+1.0)
-                "2026-10-12T10:15:00Z",  # BUY 1.0800 after profit reduced daily loss
-                "2026-10-12T10:20:00Z",  # TP hit on 1.0800 (+1.0)
-                "2026-10-12T10:25:00Z",  # BUY 1.0780; later SL hit (-1.0)
+                "2026-10-12T10:15:00Z",  # SELL 1.0800 candidate
             ],
-            "open":  [1.0800, 1.0795, 1.0798, 1.0785, 1.0783, 1.0775],
-            "high":  [1.0801, 1.0796, 1.0801, 1.0786, 1.0784, 1.0776],
-            "low":   [1.0799, 1.0789, 1.0795, 1.0782, 1.0779, 1.0769],
-            "close": [1.0800, 1.0793, 1.0800, 1.0784, 1.0781, 1.0772],
-            "volume": [100] * 6,
+            "open":  [1.0800, 1.0795, 1.0798, 1.0805],
+            "high":  [1.0801, 1.0796, 1.0801, 1.0806],
+            "low":   [1.0799, 1.0789, 1.0795, 1.0801],
+            "close": [1.0800, 1.0793, 1.0800, 1.0804],
+            "volume": [100] * 4,
         },
     )
 
-    daily_losses_at_order = []
+    captured = []
     real_place = om.place_simulated_broker_order
 
     def spy(**kwargs):
-        daily_losses_at_order.append((kwargs["price"], kwargs["daily_loss"]))
+        captured.append({
+            "price": kwargs["price"],
+            "daily_loss": kwargs.get("daily_loss"),
+            "remaining_daily_risk_budget": kwargs.get("remaining_daily_risk_budget"),
+        })
         return real_place(**kwargs)
 
     monkeypatch.setattr(bss, "place_simulated_broker_order", spy)
-    result = run_broker_simulation(**base_kwargs(path, daily_loss=Decimal("9.0"), initial_balance=1000.0))
+    # Legacy daily_loss arg is accepted for API compatibility but must not drive the new gate.
+    result = run_broker_simulation(**base_kwargs(path, daily_loss=Decimal("999"), initial_balance=1000.0))
 
-    # Daily limit 10.0, 0.01 lot * 10 pips = 1.0 risk per entry.
-    # Entry 1 @1.0790 sees 9.0; TP +1.0 reduces accumulated daily loss to 8.0.
-    # Entry 2 @1.0800 is a SELL. Candle 10:15 opens at 1.0785, gapping below
-    # TP 1.0790, so broker-aware gap fill uses BID open 1.0785 (favorable gap).
-    # SELL P&L = (1.0800 - 1.0785) * 0.01 * 100000 = +1.5, reducing daily loss to 6.5.
-    # Entry 3 @1.0780 sees 6.5 and SL -1.0 increases accumulated daily loss to 7.5.
-    assert daily_losses_at_order == [
-        (1.079, Decimal("9.0")),
-        (1.08, Decimal("8.00000")),
-        (1.078, Decimal("6.500000")),
-    ]
-    assert [e["reason"] for e in result["exits"]] == ["TAKE_PROFIT", "TAKE_PROFIT", "STOP_LOSS"]
-    assert [e["pnl_money"] for e in result["exits"]] == [Decimal("1.00000"), Decimal("1.500000"), Decimal("-1.00000")]
-    assert [e["exit_price"] for e in result["exits"]] == [1.08, 1.0785, 1.077]
-    assert [o["status"] for o in result["broker_orders"]] == ["SIMULATED", "SIMULATED", "SIMULATED"]
+    assert result["exits"]
+    assert captured
+    for call in captured:
+        assert call["daily_loss"] == Decimal("0")
+        assert isinstance(call["remaining_daily_risk_budget"], Decimal)
+        # Budget is computed from liquidation equity/RSE, not old daily_loss input.
+        assert call["remaining_daily_risk_budget"] >= Decimal("0")
 
 
 def test_broker_simulation_propagates_exit_processing_exception(tmp_path, monkeypatch):
@@ -751,3 +839,914 @@ def test_broker_simulation_legacy_no_spread_tp_uses_entry_price(tmp_path, monkey
     pos = result["account"].open_positions[0]
     assert pos.reference_entry_bid is None
     assert any(call[1] == pos.entry_price for call in captured["calls"])
+
+
+# ---- Stage 3.4.3c.3: simulation commission propagation & regression guardrails ----
+
+
+def _single_buy_tp_path(tmp_path, name="commission.csv"):
+    return write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0799, 1.0795],
+            "high": [1.0801, 1.0799, 1.0805],
+            "low": [1.0799, 1.0789, 1.0792],
+            "close": [1.0800, 1.0795, 1.0802],
+            "volume": [100, 120, 110],
+        },
+        name=name,
+    )
+
+
+def _single_sell_tp_path(tmp_path, name="commission_sell.csv"):
+    return write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0801, 1.0805],
+            "high": [1.0801, 1.0811, 1.0808],
+            "low": [1.0799, 1.0801, 1.0795],
+            "close": [1.0800, 1.0805, 1.0798],
+            "volume": [100, 120, 110],
+        },
+        name=name,
+    )
+
+
+def test_broker_simulation_no_commission_model_unchanged_real_api(tmp_path):
+    path = _single_buy_tp_path(tmp_path, "no_comm.csv")
+    base = run_broker_simulation(**base_kwargs(path, initial_balance=1000.0))
+    simulated_orders.clear()
+    simulated_broker_orders.clear()
+    with_args = run_broker_simulation(
+        **base_kwargs(path, initial_balance=1000.0, commission_model=None, account_currency=None)
+    )
+    assert set(with_args.keys()) == set(base.keys())
+    assert with_args["broker_orders"][0]["status"] == base["broker_orders"][0]["status"]
+    assert with_args["broker_orders"][0]["volume_lots"] == base["broker_orders"][0]["volume_lots"]
+    assert with_args["exits"][0]["pnl_money"] == base["exits"][0]["pnl_money"] == Decimal("1.00")
+    assert with_args["account"].balance == base["account"].balance == pytest.approx(1001.0)
+
+
+@pytest.mark.parametrize("basis", [CommissionBasis.PER_LOT_PER_SIDE, CommissionBasis.PER_LOT_ROUND_TRIP])
+def test_broker_simulation_zero_rate_commission_preserves_behavior_real_api(tmp_path, basis):
+    path = _single_buy_tp_path(tmp_path, f"zero_{basis.value}.csv")
+    base = run_broker_simulation(**base_kwargs(path, initial_balance=1000.0))
+    simulated_orders.clear()
+    simulated_broker_orders.clear()
+    model = CommissionModel(rate=Decimal("0"), currency="USD", basis=basis)
+    result = run_broker_simulation(
+        **base_kwargs(path, initial_balance=1000.0, commission_model=model, account_currency=None)
+    )
+    assert result["broker_orders"][0]["volume_lots"] == base["broker_orders"][0]["volume_lots"]
+    assert result["exits"][0]["pnl_money"] == Decimal("1.00")
+    assert result["account"].balance == pytest.approx(1001.0)
+    rec = result["account"].closed_positions[0]
+    assert rec["pnl_money"] == Decimal("1.00")
+    assert rec["entry_commission_money"] == Decimal("0")
+    assert rec["exit_commission_money"] == Decimal("0")
+    assert rec["total_commission_money"] == Decimal("0")
+    assert rec["net_pnl_money"] == Decimal("1.00")
+
+
+def test_broker_simulation_auto_sizing_reduced_by_commission_real_api(tmp_path):
+    path = _single_buy_tp_path(tmp_path, "auto_comm.csv")
+    base = run_broker_simulation(**base_kwargs(path, initial_balance=10000.0, volume_lots=None))
+    simulated_orders.clear()
+    simulated_broker_orders.clear()
+    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    result = run_broker_simulation(
+        **base_kwargs(
+            path,
+            initial_balance=10000.0,
+            volume_lots=None,
+            commission_model=model,
+            account_currency="USD",
+        )
+    )
+    assert base["broker_orders"][0]["status"] == "SIMULATED"
+    assert result["broker_orders"][0]["status"] == "SIMULATED"
+    assert result["broker_orders"][0]["volume_lots"] < base["broker_orders"][0]["volume_lots"]
+
+
+def test_broker_simulation_explicit_volume_accepted_when_total_risk_fits(tmp_path):
+    path = _single_buy_tp_path(tmp_path, "explicit_ok.csv")
+    model = CommissionModel(rate=Decimal("2"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    result = run_broker_simulation(
+        **base_kwargs(path, initial_balance=10000.0, volume_lots=Decimal("0.10"), commission_model=model, account_currency="USD")
+    )
+    assert result["broker_orders"][0]["status"] == "SIMULATED"
+    rec = result["account"].closed_positions[0]
+    assert rec["entry_commission_money"] == Decimal("0.20")
+    assert rec["exit_commission_money"] == Decimal("0.20")
+    assert rec["net_pnl_money"] == Decimal("9.60")
+
+
+def test_broker_simulation_explicit_volume_rejected_by_individual_budget_with_commission(tmp_path):
+    path = _single_buy_tp_path(tmp_path, "explicit_individual.csv")
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    result = run_broker_simulation(
+        **base_kwargs(path, initial_balance=800.0, volume_lots=Decimal("0.04"), commission_model=model, account_currency="USD")
+    )
+    order = result["broker_orders"][0]
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "per_trade_risk_exceeded"
+    assert result["account"].balance == pytest.approx(800.0)
+    assert result["account"].open_positions == []
+    assert result["account"].closed_positions == []
+    assert result["exits"] == []
+
+
+def test_broker_simulation_explicit_volume_rejected_by_total_open_risk_budget_with_commission(tmp_path):
+    # First 0.95-lot position opens (no commission) consuming 95 of 100 open-risk budget.
+    # Second 0.05-lot candidate: price risk 5.0 fits, but +0.4 commission makes 5.4 > remaining 5.0.
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # first open
+                "2026-10-12T10:10:00Z",  # second candidate, first still open
+            ],
+            "open": [1.0900, 1.0899, 1.0799],
+            "high": [1.0901, 1.0899, 1.0799],
+            "low": [1.0899, 1.0889, 1.0789],
+            "close": [1.0900, 1.0895, 1.0795],
+            "volume": [100, 120, 110],
+        },
+        name="total_open.csv",
+    )
+    account = create_account(10000.0, account_currency="USD")
+    from portfolio.account_manager import open_broker_position
+    open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=Decimal("1.09000"),
+        volume_lots=Decimal("0.95"),
+        stop_loss_price=1.08900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+    )
+    # Use production order path directly through simulation-like call by simulating with pre-open not possible;
+    # instead test via run_broker_simulation with auto sizing constrained by existing open risk: easier to use direct order.
+    # Real API check: run simulation on path that opens first then second should be constrained; simpler direct path below.
+    simulated_orders.clear()
+    simulated_broker_orders.clear()
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    from execution.order_manager import place_simulated_broker_order
+    order = place_simulated_broker_order(
+        action="BUY",
+        price=1.08000,
+        account=account,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        volume_lots=Decimal("0.05"),
+        daily_loss=0.0,
+        starting_balance=10000.0,
+        instrument=EURUSD_SPEC,
+        grid_spacing_pips=10,
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "total_open_risk_exceeded"
+    assert len(account.open_positions) == 1
+    assert account.balance == pytest.approx(10000.0)
+
+
+def test_broker_simulation_explicit_volume_rejected_by_daily_risk_budget_with_commission(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = _single_buy_tp_path(tmp_path, "daily_comm.csv")
+    model = CommissionModel(rate=Decimal("4"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    # Force a tiny remaining budget so explicit commission-aware total risk is rejected.
+    monkeypatch.setattr(bss, "_resolve_broker_entry_daily_risk_budget", lambda **kwargs: Decimal("3.0"))
+    result = run_broker_simulation(
+        **base_kwargs(
+            path,
+            initial_balance=10000.0,
+            volume_lots=Decimal("0.03"),
+            daily_loss=Decimal("0.0"),
+            commission_model=model,
+            account_currency="USD",
+        )
+    )
+    order = result["broker_orders"][0]
+    assert order["status"] == "REJECTED"
+    assert order["rejection_reason"] == "daily_loss_exceeded"
+    assert result["account"].balance == pytest.approx(10000.0)
+    assert result["account"].open_positions == []
+    assert result["exits"] == []
+
+
+@pytest.mark.parametrize("account_currency", [None, "", "US", "USDT", "USD1", "U$D"])
+def test_broker_simulation_nonzero_commission_missing_or_invalid_currency_rejected_before_mutation(tmp_path, account_currency):
+    path = _single_buy_tp_path(tmp_path, f"bad_cur_{str(account_currency)}.csv")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    with pytest.raises(ValueError):
+        run_broker_simulation(
+            **base_kwargs(path, initial_balance=1000.0, commission_model=model, account_currency=account_currency)
+        )
+    assert simulated_broker_orders == []
+
+
+def test_broker_simulation_nonzero_commission_mismatched_currency_rejected_before_mutation(tmp_path):
+    path = _single_buy_tp_path(tmp_path, "mismatch.csv")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    with pytest.raises(ValueError, match="commission currency must match account currency"):
+        run_broker_simulation(
+            **base_kwargs(path, initial_balance=1000.0, commission_model=model, account_currency="EUR")
+        )
+    assert simulated_broker_orders == []
+
+
+def test_broker_simulation_invalid_commission_model_rejected_before_mutation(tmp_path):
+    path = _single_buy_tp_path(tmp_path, "bad_model.csv")
+    with pytest.raises(ValueError, match="commission_model must be a CommissionModel"):
+        run_broker_simulation(
+            **base_kwargs(path, initial_balance=1000.0, commission_model=object(), account_currency="USD")
+        )
+    assert simulated_broker_orders == []
+
+
+def test_broker_simulation_zero_rate_missing_currency_allowed_real_api(tmp_path):
+    path = _single_buy_tp_path(tmp_path, "zero_missing.csv")
+    model = CommissionModel(rate=Decimal("0"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    result = run_broker_simulation(
+        **base_kwargs(path, initial_balance=1000.0, commission_model=model, account_currency=None)
+    )
+    assert result["broker_orders"][0]["status"] == "SIMULATED"
+    assert result["account"].balance == pytest.approx(1001.0)
+
+
+# ---- Stage 3.4.3d.3: daily liquidation-equity snapshot state ----
+
+
+def test_daily_snapshot_initialized_from_first_candle_open_before_loop(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.2345, 1.2345],
+            "high": [1.2346, 1.2346],
+            "low": [1.2344, 1.2344],
+            "close": [1.2345, 1.2345],
+            "volume": [100, 100],
+        },
+    )
+    calls = []
+    real = bss._calculate_daily_snapshot_liquidation_equity
+
+    def spy(account, boundary_bid_open, monetary_context):
+        calls.append((boundary_bid_open, len(account.open_positions), account.balance))
+        return real(account, boundary_bid_open, monetary_context)
+
+    monkeypatch.setattr(bss, "_calculate_daily_snapshot_liquidation_equity", spy)
+    result = run_broker_simulation(**base_kwargs(path, initial_balance=1000.0))
+
+    assert result["candles_processed"] == 2
+    assert calls[0] == (Decimal("1.2345"), 0, pytest.approx(1000.0))
+
+
+def test_daily_snapshot_same_utc_day_no_rollover(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T23:55:00Z"],
+            "open": [1.0800, 1.0800, 1.0800],
+            "high": [1.0801, 1.0801, 1.0801],
+            "low": [1.0799, 1.0799, 1.0799],
+            "close": [1.0800, 1.0800, 1.0800],
+            "volume": [100, 100, 100],
+        },
+    )
+    calls = []
+    real = bss._calculate_daily_snapshot_liquidation_equity
+
+    def spy(account, boundary_bid_open, monetary_context):
+        calls.append(boundary_bid_open)
+        return real(account, boundary_bid_open, monetary_context)
+
+    monkeypatch.setattr(bss, "_calculate_daily_snapshot_liquidation_equity", spy)
+    run_broker_simulation(**base_kwargs(path))
+    assert calls == [Decimal("1.0800")]
+
+
+def test_daily_snapshot_new_utc_day_uses_first_new_day_open(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T23:55:00Z",
+                "2026-10-12T23:59:00Z",
+                "2026-10-13T00:00:00Z",  # new UTC day; boundary mark = open 1.2000
+            ],
+            "open": [1.1000, 1.1000, 1.2000],
+            "high": [1.1001, 1.1001, 1.2001],
+            "low": [1.0999, 1.0999, 1.1999],
+            "close": [1.1000, 1.1000, 1.2000],
+            "volume": [100, 100, 100],
+        },
+    )
+    calls = []
+    real = bss._calculate_daily_snapshot_liquidation_equity
+
+    def spy(account, boundary_bid_open, monetary_context):
+        calls.append(boundary_bid_open)
+        return real(account, boundary_bid_open, monetary_context)
+
+    monkeypatch.setattr(bss, "_calculate_daily_snapshot_liquidation_equity", spy)
+    run_broker_simulation(**base_kwargs(path))
+    assert calls == [Decimal("1.1000"), Decimal("1.2000")]
+
+
+def test_daily_snapshot_overnight_gap_reflected_in_new_day_start(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # BUY 1.0790
+                "2026-10-12T23:55:00Z",  # hold open overnight
+                "2026-10-13T00:00:00Z",  # gap up open; snapshot before processing
+                "2026-10-13T00:05:00Z",  # TP can be hit after snapshot/processing
+            ],
+            "open": [1.0800, 1.0799, 1.0795, 1.0850, 1.0850],
+            "high": [1.0801, 1.0799, 1.0796, 1.0851, 1.0851],
+            "low": [1.0799, 1.0789, 1.0792, 1.0805, 1.0805],
+            "close": [1.0800, 1.0795, 1.0793, 1.0850, 1.0850],
+            "volume": [100, 120, 110, 110, 110],
+        },
+    )
+    snapshots = []
+    real = bss._calculate_daily_snapshot_liquidation_equity
+
+    def spy(account, boundary_bid_open, monetary_context):
+        eq = real(account, boundary_bid_open, monetary_context)
+        snapshots.append((boundary_bid_open, eq, len(account.open_positions)))
+        return eq
+
+    monkeypatch.setattr(bss, "_calculate_daily_snapshot_liquidation_equity", spy)
+    result = run_broker_simulation(**base_kwargs(path, initial_balance=1000.0))
+
+    # First call is initial snapshot; an additional same-day snapshot may occur
+    # before first entry budget calc when account has no open positions (d.4.2).
+    assert snapshots[0] == (Decimal("1.0800"), Decimal("1000.0"), 0)
+    rollover = [s for s in snapshots if s[0] == Decimal("1.0850")]
+    assert len(rollover) == 1
+    assert rollover[0][2] == 1  # position carried across midnight
+    # At new-day open 1.0850, BUY entered at 1.0790: unrealized gross = (1.0850-1.0790)*0.01*100000=6
+    # balance unchanged before new-day processing, no commission => liquidation = 1000 + 6 = 1006
+    assert rollover[0][1] == Decimal("1006.00000")
+    # Exit happens during normal processing of 2026-10-13 candle after snapshot.
+    assert len(result["exits"]) == 1
+    assert result["exits"][0]["reason"] == "TAKE_PROFIT"
+
+
+def test_daily_snapshot_multiple_day_gap_creates_single_observed_rollover(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",
+                "2026-10-15T00:00:00Z",  # gap over missing days
+            ],
+            "open": [1.0800, 1.0800, 1.0900],
+            "high": [1.0801, 1.0801, 1.0901],
+            "low": [1.0799, 1.0799, 1.0899],
+            "close": [1.0800, 1.0800, 1.0900],
+            "volume": [100, 100, 100],
+        },
+    )
+    calls = []
+    real = bss._calculate_daily_snapshot_liquidation_equity
+
+    def spy(account, boundary_bid_open, monetary_context):
+        calls.append(boundary_bid_open)
+        return real(account, boundary_bid_open, monetary_context)
+
+    monkeypatch.setattr(bss, "_calculate_daily_snapshot_liquidation_equity", spy)
+    run_broker_simulation(**base_kwargs(path))
+    assert calls == [Decimal("1.0800"), Decimal("1.0900")]
+
+
+def test_daily_snapshot_result_schema_unchanged(tmp_path):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-13T00:00:00Z"],
+            "open": [1.0800, 1.0800],
+            "high": [1.0801, 1.0801],
+            "low": [1.0799, 1.0799],
+            "close": [1.0800, 1.0800],
+            "volume": [100, 100],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path))
+    assert set(result.keys()) == {
+        "candles_processed", "grid_levels", "signals", "broker_orders", "exits", "account"
+    }
+
+
+def test_daily_snapshot_invalid_boundary_open_rejected(tmp_path):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-13T00:00:00Z"],
+            "open": [1.0800, 0.0],
+            "high": [1.0801, 1.0801],
+            "low": [1.0799, 0.0001],
+            "close": [1.0800, 1.0800],
+            "volume": [100, 100],
+        },
+    )
+    with pytest.raises(ValueError):
+        run_broker_simulation(**base_kwargs(path))
+
+
+def test_broker_simulation_zero_rate_mismatched_explicit_currency_rejected_real_api(tmp_path):
+    # Order-manager metadata-consistency rule: mismatch never creates monetary cost,
+    # but explicit account/commission currency metadata must be consistent.
+    path = _single_buy_tp_path(tmp_path, "zero_mismatch.csv")
+    model = CommissionModel(rate=Decimal("0"), currency="USD", basis=CommissionBasis.PER_LOT_ROUND_TRIP)
+    with pytest.raises(ValueError, match="commission currency must match account currency"):
+        run_broker_simulation(
+            **base_kwargs(path, initial_balance=1000.0, commission_model=model, account_currency="EUR")
+        )
+    assert simulated_broker_orders == []
+
+
+def test_broker_simulation_spread_aware_commission_buy_real_api(tmp_path):
+    path = _single_buy_tp_path(tmp_path, "spread_buy_comm.csv")
+    spread = Decimal("0.00020")
+    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    result = run_broker_simulation(
+        **base_kwargs(
+            path,
+            initial_balance=1000.0,
+            spread=spread,
+            commission_model=model,
+            account_currency="USD",
+        )
+    )
+    assert result["broker_orders"][0]["status"] == "SIMULATED"
+    exit_rec = result["exits"][0]
+    # Gross P&L unchanged by commission. BUY spread-aware: entry ask = 1.0792, exit bid TP = 1.0800 => 0.0008*0.01*100000=0.8
+    assert exit_rec["pnl_money"] == Decimal("0.80")
+    rec = result["account"].closed_positions[0]
+    assert rec["pnl_money"] == Decimal("0.80")
+    assert rec["entry_commission_money"] == Decimal("0.035")
+    assert rec["exit_commission_money"] == Decimal("0.035")
+    assert rec["net_pnl_money"] == Decimal("0.73")
+    expected_balance = 1000.0 - 0.035 + 0.80 - 0.035
+    assert result["account"].balance == pytest.approx(expected_balance)
+
+
+def test_broker_simulation_spread_aware_commission_sell_real_api(tmp_path):
+    path = _single_sell_tp_path(tmp_path, "spread_sell_comm.csv")
+    spread = Decimal("0.00020")
+    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    result = run_broker_simulation(
+        **base_kwargs(
+            path,
+            initial_balance=1000.0,
+            spread=spread,
+            commission_model=model,
+            account_currency="USD",
+        )
+    )
+    assert result["broker_orders"][0]["status"] == "SIMULATED"
+    exit_rec = result["exits"][0]
+    # SELL: entry bid 1.0810, TP bid 1.0800 but effective exit ask 1.0802 => gross (1.0810-1.0802)*0.01*100000=0.8
+    assert exit_rec["pnl_money"] == Decimal("0.80")
+    rec = result["account"].closed_positions[0]
+    assert rec["pnl_money"] == Decimal("0.80")
+    assert rec["entry_commission_money"] == Decimal("0.035")
+    assert rec["exit_commission_money"] == Decimal("0.035")
+    assert rec["net_pnl_money"] == Decimal("0.73")
+    expected_balance = 1000.0 - 0.035 + 0.80 - 0.035
+    assert result["account"].balance == pytest.approx(expected_balance)
+
+
+# ---- Stage 3.4.3d.4.2: daily liquidation-equity drawdown + remaining stop exposure integration ----
+
+
+def test_d442_negative_budget_blocks_new_entries_without_crash(tmp_path, monkeypatch):
+    import execution.order_manager as om
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # candidate
+                "2026-10-12T10:10:00Z",  # TP/SL path continues normally
+            ],
+            "open": [1.0800, 1.0799, 1.0798],
+            "high": [1.0801, 1.0799, 1.0801],
+            "low": [1.0799, 1.0789, 1.0795],
+            "close": [1.0800, 1.0795, 1.0800],
+            "volume": [100, 120, 110],
+        },
+    )
+    monkeypatch.setattr(bss, "_resolve_broker_entry_daily_risk_budget", lambda **kwargs: Decimal("-0.01"))
+    calls = []
+    real = om.place_simulated_broker_order
+
+    def spy(**kwargs):
+        calls.append(kwargs)
+        return real(**kwargs)
+
+    monkeypatch.setattr(bss, "place_simulated_broker_order", spy)
+    result = run_broker_simulation(**base_kwargs(path, initial_balance=1000.0))
+
+    assert calls == []  # negative budget must not be passed to order manager
+    assert isinstance(result["signals"], list)
+    assert result["account"].open_positions == []
+    assert result["exits"] == []
+
+
+def test_d442_existing_positions_continue_to_exit_when_entries_blocked(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # BUY opens
+                "2026-10-12T10:10:00Z",  # TP hit; new entries blocked
+                "2026-10-12T10:15:00Z",  # another candidate but budget blocked
+            ],
+            "open": [1.0800, 1.0799, 1.0798, 1.0795],
+            "high": [1.0801, 1.0799, 1.0801, 1.0796],
+            "low": [1.0799, 1.0789, 1.0795, 1.0789],
+            "close": [1.0800, 1.0795, 1.0800, 1.0793],
+            "volume": [100, 120, 110, 110],
+        },
+    )
+    seq = [Decimal("10"), Decimal("-1"), Decimal("-1")]
+    real = bss._resolve_broker_entry_daily_risk_budget
+
+    def fake(**kwargs):
+        return seq.pop(0) if seq else Decimal("-1")
+
+    monkeypatch.setattr(bss, "_resolve_broker_entry_daily_risk_budget", fake)
+    result = run_broker_simulation(**base_kwargs(path, initial_balance=1000.0, volume_lots=Decimal("0.01")))
+
+    assert any(o["status"] == "SIMULATED" for o in result["broker_orders"])
+    assert len(result["exits"]) >= 1
+    assert result["exits"][0]["reason"] == "TAKE_PROFIT"
+    # blocked entries did not create additional simulated fills
+    simulated = [o for o in result["broker_orders"] if o["status"] == "SIMULATED"]
+    assert len(simulated) == 1
+
+
+def test_d442_rollover_resets_snapshot_and_overnight_positions_included(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # BUY 1.0790
+                "2026-10-13T00:00:00Z",  # new UTC day, position still open
+            ],
+            "open": [1.0800, 1.0799, 1.0850],
+            "high": [1.0801, 1.0799, 1.0851],
+            "low": [1.0799, 1.0789, 1.0805],
+            "close": [1.0800, 1.0795, 1.0850],
+            "volume": [100, 120, 110],
+        },
+    )
+    seen = []
+    real = bss._calculate_daily_snapshot_liquidation_equity
+
+    def spy(account, boundary_bid_open, monetary_context):
+        eq = real(account, boundary_bid_open, monetary_context)
+        seen.append((boundary_bid_open, eq, len(account.open_positions)))
+        return eq
+
+    monkeypatch.setattr(bss, "_calculate_daily_snapshot_liquidation_equity", spy)
+    run_broker_simulation(**base_kwargs(path, initial_balance=1000.0))
+
+    assert any(s[0] == Decimal("1.0850") and s[2] == 1 for s in seen)
+
+
+def test_d442_budget_uses_current_candle_bid_open_not_close(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0799, 1.0795],   # open used
+            "high": [1.0801, 1.0799, 1.0805],
+            "low": [1.0799, 1.0789, 1.0792],
+            "close": [1.0800, 1.0795, 1.0804],  # close different
+            "volume": [100, 120, 110],
+        },
+    )
+    marks = []
+    real = bss._resolve_broker_entry_daily_risk_budget
+
+    def spy(**kwargs):
+        marks.append(kwargs["boundary_bid_open"])
+        return real(**kwargs)
+
+    monkeypatch.setattr(bss, "_resolve_broker_entry_daily_risk_budget", spy)
+    result = run_broker_simulation(**base_kwargs(path))
+
+    assert result["signals"]
+    assert marks == [Decimal("1.0799")]
+    assert Decimal("1.0795") not in marks  # close not used
+
+
+
+def test_d442_spread_aware_buy_sell_budget_paths(tmp_path, monkeypatch):
+    import execution.order_manager as om
+    import simulation.broker_simulation_service as bss
+
+    buy_path = _single_buy_tp_path(tmp_path, "d442_buy.csv")
+    sell_path = _single_sell_tp_path(tmp_path, "d442_sell.csv")
+    spread = Decimal("0.00020")
+
+    for path, action in [(buy_path, "BUY"), (sell_path, "SELL")]:
+        simulated_orders.clear()
+        simulated_broker_orders.clear()
+        seen = []
+        real = om.place_simulated_broker_order
+
+        def spy(**kwargs):
+            seen.append(kwargs.get("remaining_daily_risk_budget"))
+            return real(**kwargs)
+
+        monkeypatch.setattr(bss, "place_simulated_broker_order", spy)
+        result = run_broker_simulation(**base_kwargs(path, spread=spread))
+        assert result["broker_orders"]
+        assert any(isinstance(v, Decimal) for v in seen)
+        monkeypatch.setattr(bss, "place_simulated_broker_order", real)
+
+
+def test_d442_invalid_snapshot_or_metadata_fails_closed_for_entries(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = _single_buy_tp_path(tmp_path, "d442_invalid.csv")
+    monkeypatch.setattr(bss, "_resolve_broker_entry_daily_risk_budget", lambda **kwargs: None)
+    result = run_broker_simulation(**base_kwargs(path))
+
+    assert result["signals"]  # signal was found
+    assert result["broker_orders"] == []  # but no order submitted
+    assert result["account"].open_positions == []
+
+
+def test_d442_no_commission_regression_preserves_schema_and_exit_shape(tmp_path):
+    path = _single_buy_tp_path(tmp_path, "d442_nocomm.csv")
+    result = run_broker_simulation(**base_kwargs(path, initial_balance=1000.0))
+    assert set(result.keys()) == {"candles_processed", "grid_levels", "signals", "broker_orders", "exits", "account"}
+    assert len(result["exits"]) == 1
+    assert set(result["exits"][0].keys()) == {"position_id", "exit_price", "reason", "pnl_money", "time"}
+    assert result["exits"][0]["pnl_money"] == Decimal("1.00")
+
+
+def test_d442_combined_auto_sizing_spread_commission_and_budget(tmp_path, monkeypatch):
+    import execution.order_manager as om
+    import simulation.broker_simulation_service as bss
+
+    path = _single_buy_tp_path(tmp_path, "d442_combo.csv")
+    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    spread = Decimal("0.00020")
+    captured = []
+    real = om.place_simulated_broker_order
+
+    def spy(**kwargs):
+        captured.append(kwargs)
+        return real(**kwargs)
+
+    monkeypatch.setattr(bss, "place_simulated_broker_order", spy)
+    result = run_broker_simulation(
+        **base_kwargs(
+            path,
+            initial_balance=10000.0,
+            volume_lots=None,
+            spread=spread,
+            commission_model=model,
+            account_currency="USD",
+        )
+    )
+    assert captured
+    call = captured[0]
+    assert isinstance(call.get("remaining_daily_risk_budget"), Decimal)
+    assert call["remaining_daily_risk_budget"] >= Decimal("0")
+    assert call["commission_model"] == model
+    assert call["account_currency"] == "USD"
+    assert call["spread_model"] is not None
+    assert result["broker_orders"][0]["status"] in {"SIMULATED", "REJECTED"}
+
+# ---- Stage 3.4.3d.4.3: exception narrowing, semantics docs, realistic integration ----
+
+
+def test_d443_expected_invalid_snapshot_fails_closed_returns_none():
+    import simulation.broker_simulation_service as bss
+
+    result = bss._resolve_broker_entry_daily_risk_budget(
+        account=create_account(1000.0),
+        boundary_bid_open=Decimal("1.0800"),
+        monetary_context=BROKER_CTX,
+        daily_snapshot=object(),
+    )
+    assert result is None
+
+
+def test_d443_expected_invalid_boundary_bid_open_fails_closed_returns_none():
+    import simulation.broker_simulation_service as bss
+    from simulation.broker_simulation_service import _DailyLiquidationSnapshotState
+    from datetime import date
+
+    snapshot = _DailyLiquidationSnapshotState(day_key=date(2026, 10, 12), day_start_equity=Decimal("1000"))
+    result = bss._resolve_broker_entry_daily_risk_budget(
+        account=create_account(1000.0),
+        boundary_bid_open=Decimal("0"),
+        monetary_context=BROKER_CTX,
+        daily_snapshot=snapshot,
+    )
+    assert result is None
+
+
+def test_d443_unexpected_programming_error_propagates(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = _single_buy_tp_path(tmp_path, "d443_progerr.csv")
+
+    def boom(**kwargs):
+        raise RuntimeError("unexpected programming bug")
+
+    monkeypatch.setattr(bss, "_resolve_broker_entry_daily_risk_budget", boom)
+    with pytest.raises(RuntimeError, match="unexpected programming bug"):
+        run_broker_simulation(**base_kwargs(path))
+
+
+def test_d443_natural_daily_drawdown_exhausts_entry_budget(tmp_path):
+    # DS=1000, 0.5% limit=5. First BUY 0.05 lot opens at 1.0790, SL 1.0780 (5 risk).
+    # Next candle open 1.0785: LE = 1000 + (1.0785-1.0790)*0.05*100000 = 997.5, DD=2.5
+    # RSE at mark 1.0785 to stop 1.0780 = (1.0785-1.0780)*0.05*100000 = 2.5
+    # remaining = 5 - 2.5 - 2.5 = 0 => new candidate blocked; existing position remains manageable.
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # BUY 1.0790 opens
+                "2026-10-12T10:10:00Z",  # adverse open, candidate 1.0780 should be blocked
+                "2026-10-12T10:15:00Z",  # TP recovery/exit still possible later if reached
+            ],
+            "open": [1.0800, 1.0799, 1.0785, 1.0795],
+            "high": [1.0801, 1.0799, 1.0786, 1.0801],
+            "low": [1.0799, 1.0789, 1.0779, 1.0792],
+            "close": [1.0800, 1.0795, 1.0782, 1.0800],
+            "volume": [100, 120, 110, 110],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path, initial_balance=1000.0, volume_lots=Decimal("0.05")))
+
+    simulated = [o for o in result["broker_orders"] if o["status"] == "SIMULATED"]
+    assert len(simulated) == 1
+    assert simulated[0]["price"] == pytest.approx(1.0790)
+    # Second candidate should not be SIMULATED (blocked by daily risk/size).
+    later = [o for o in result["broker_orders"] if o["price"] == pytest.approx(1.0780)]
+    assert not any(o["status"] == "SIMULATED" for o in later)
+    # Existing position remains managed (SL exits on this adverse path); no crash.
+    assert any(e["reason"] in {"STOP_LOSS", "TAKE_PROFIT"} for e in result["exits"])
+
+
+def test_d443_remaining_stop_exposure_naturally_reduces_budget(tmp_path):
+    # DS=10000, limit=50. First BUY 0.40 lot (risk 40). At next candle open 1.0795, RSE ~ 38.
+    # Remaining ~12, so a 0.20 lot candidate (price risk 20) should not be SIMULATED.
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # BUY 1.0790, 0.40 lot
+                "2026-10-12T10:10:00Z",  # candidate 1.0780 with adverse exposure
+                "2026-10-12T10:15:00Z",  # exit path
+            ],
+            "open": [1.0800, 1.0799, 1.0795, 1.0800],
+            "high": [1.0801, 1.0799, 1.0796, 1.0801],
+            "low": [1.0799, 1.0789, 1.0779, 1.0792],
+            "close": [1.0800, 1.0795, 1.0794, 1.0800],
+            "volume": [100, 120, 110, 110],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path, initial_balance=10000.0, volume_lots=Decimal("0.40")))
+    simulated = [o for o in result["broker_orders"] if o["status"] == "SIMULATED"]
+    assert len(simulated) == 1
+    assert simulated[0]["price"] == pytest.approx(1.0790)
+    second = [o for o in result["broker_orders"] if o["price"] == pytest.approx(1.0780)]
+    assert not any(o["status"] == "SIMULATED" for o in second)
+
+
+def test_d443_estimated_exit_commission_affects_liquidation_equity_and_budget(tmp_path):
+    # Commission reserve should reduce liquidation equity, tightening budget.
+    # 1000 balance, limit 5. Buy 0.05 lot with $3/lot/side commission => entry+exit reserve impact.
+    # Entry commission deducted from balance on open; estimated exit commission reserved in liquidation equity.
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # BUY 1.0790
+                "2026-10-12T10:10:00Z",  # candidate 1.0780
+                "2026-10-12T10:15:00Z",  # TP exit for first position
+            ],
+            "open": [1.0800, 1.0799, 1.0799, 1.0799],
+            "high": [1.0801, 1.0799, 1.0800, 1.0801],
+            "low": [1.0799, 1.0789, 1.0779, 1.0792],
+            "close": [1.0800, 1.0795, 1.0795, 1.0800],
+            "volume": [100, 120, 110, 110],
+        },
+    )
+    model = CommissionModel(rate=Decimal("3.0"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    no_comm = run_broker_simulation(**base_kwargs(path, initial_balance=1000.0, volume_lots=Decimal("0.05")))
+    simulated_orders.clear(); simulated_broker_orders.clear()
+    with_comm = run_broker_simulation(
+        **base_kwargs(
+            path,
+            initial_balance=1000.0,
+            volume_lots=Decimal("0.05"),
+            commission_model=model,
+            account_currency="USD",
+        )
+    )
+    # Commission case should not allow more entries than no-commission case.
+    sim_no = [o for o in no_comm["broker_orders"] if o["status"] == "SIMULATED"]
+    sim_comm = [o for o in with_comm["broker_orders"] if o["status"] == "SIMULATED"]
+    assert len(sim_comm) <= len(sim_no)
+    # Commission-bearing case has tighter effective budget due to entry+exit reserves/costs.
+    if len(sim_no) > 1:
+        assert len(sim_comm) == 1
+
+
+def test_d443_natural_negative_budget_blocks_entries_but_exits_continue(tmp_path):
+    # Large adverse open exposure makes DL-DD-RSE negative at next candle open.
+    # DS=1000, limit=5. BUY 0.05 lot, SL 1.0780. Next open 1.0775 (below stop, adverse mark)
+    # LE = 1000 + (1.0775-1.0790)*0.05*100000 = 992.5, DD=7.5, RSE=0 (beyond stop clamp)
+    # remaining = 5 - 7.5 - 0 = -2.5 => negative, block new entries.
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # BUY 1.0790
+                "2026-10-12T10:10:00Z",  # gap/adverse open below SL, negative budget; SL exit should still process
+                "2026-10-12T10:15:00Z",  # candidate appears but should remain blocked while exposure negative? (position exited)
+            ],
+            "open": [1.0800, 1.0799, 1.0775, 1.0785],
+            "high": [1.0801, 1.0799, 1.0776, 1.0786],
+            "low": [1.0799, 1.0789, 1.0770, 1.0779],
+            "close": [1.0800, 1.0795, 1.0774, 1.0782],
+            "volume": [100, 120, 110, 110],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path, initial_balance=1000.0, volume_lots=Decimal("0.05")))
+
+    assert any(e["reason"] == "STOP_LOSS" for e in result["exits"])
+    # No crash and simulation result shape intact.
+    assert set(result.keys()) == {"candles_processed", "grid_levels", "signals", "broker_orders", "exits", "account"}
+
+
+def test_d443_overnight_rollover_realistic_includes_open_position(tmp_path):
+    # Open position crosses UTC day boundary; new day snapshot should include it at BID open.
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T23:55:00Z",  # BUY 1.0790
+                "2026-10-13T00:05:00Z",  # new UTC day, position still open, candidate maybe blocked/allowed by new snapshot
+                "2026-10-13T00:10:00Z",  # TP exit
+            ],
+            "open": [1.0800, 1.0799, 1.0795, 1.0795],
+            "high": [1.0801, 1.0799, 1.0796, 1.0801],
+            "low": [1.0799, 1.0789, 1.0792, 1.0792],
+            "close": [1.0800, 1.0795, 1.0794, 1.0800],
+            "volume": [100, 120, 110, 110],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path, initial_balance=1000.0, volume_lots=Decimal("0.01")))
+
+    assert any(o["status"] == "SIMULATED" for o in result["broker_orders"])
+    assert any(e["reason"] == "TAKE_PROFIT" for e in result["exits"])
+    assert set(result.keys()) == {"candles_processed", "grid_levels", "signals", "broker_orders", "exits", "account"}

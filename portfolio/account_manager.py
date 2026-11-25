@@ -13,6 +13,7 @@ from config.commission import (
     CommissionBasis,
     CommissionModel,
     calculate_entry_commission,
+    calculate_exit_commission,
 )
 from config.quantity import QuantityMode
 from config.settings import INITIAL_BALANCE
@@ -952,6 +953,64 @@ def _validate_account_balance_decimal(account: Account) -> Decimal:
     return balance_dec
 
 
+def _get_position_commission_close_accounting(
+    position: Position, account: Account
+) -> dict:
+    """Return validated commission close-accounting inputs from position metadata.
+
+    No commission metadata => all None. Metadata present => reconstruct and
+    validate CommissionModel from immutable position metadata, validate currency
+    match against account.account_currency when present, and return Decimal values.
+    """
+    entry = getattr(position, "entry_commission_money", None)
+    exit_money_meta = getattr(position, "exit_commission_money", None)
+    total_meta = getattr(position, "total_commission_money", None)
+    currency = getattr(position, "commission_currency", None)
+    basis = getattr(position, "commission_basis", None)
+    rate = getattr(position, "commission_rate", None)
+
+    values = [entry, exit_money_meta, total_meta, currency, basis, rate]
+    if all(value is None for value in values):
+        return {
+            "has_commission_model": False,
+            "entry_commission_money": None,
+            "exit_commission_money": None,
+            "total_commission_money": None,
+            "net_pnl_money": None,
+            "commission_currency": None,
+            "commission_basis": None,
+            "commission_rate": None,
+            "commission_model": None,
+        }
+
+    # Re-validate state defensively before mutation.
+    _validate_position_commission_metadata_state(position, QuantityMode.BROKER_LOTS_MT5)
+
+    if not isinstance(currency, str):
+        raise _position_state_error(position, "has invalid commission_currency.")
+    if not isinstance(basis, CommissionBasis):
+        raise _position_state_error(position, "has invalid commission_basis.")
+    if not isinstance(rate, Decimal) or isinstance(rate, bool) or not rate.is_finite() or rate < 0:
+        raise _position_state_error(position, "has invalid commission_rate.")
+    if not isinstance(entry, Decimal) or isinstance(entry, bool) or not entry.is_finite() or entry < 0:
+        raise _position_state_error(position, "has invalid entry_commission_money.")
+
+    model = CommissionModel(rate=rate, currency=currency, basis=basis)
+
+    account_currency = _validate_account_currency(getattr(account, "account_currency", None))
+    if account_currency is not None and model.currency != account_currency:
+        raise ValueError("commission currency must match account currency.")
+
+    return {
+        "has_commission_model": True,
+        "entry_commission_money": entry,
+        "commission_currency": model.currency,
+        "commission_basis": model.basis,
+        "commission_rate": model.rate,
+        "commission_model": model,
+    }
+
+
 def calculate_broker_position_pnl_money(
     position: Position,
     exit_price,
@@ -1061,6 +1120,131 @@ def calculate_broker_unrealized_pnl_money(
     if not total.is_finite():
         raise ValueError("Unrealized P&L result must be finite.")
     return total
+
+
+def estimate_broker_position_exit_commission_money(
+    position: Position,
+    account: Account | None = None,
+) -> Decimal:
+    """Estimate unpaid exit commission for an open broker position.
+
+    Uses canonical volume_lots and immutable commission metadata stored on the
+    position. Positions without commission metadata contribute Decimal("0").
+    Entry commission is never deducted again by this read-only helper.
+    """
+    if not isinstance(position, Position):
+        raise ValueError("Position must be a Position.")
+
+    mode = _validate_position_state_for_account(position)
+    if mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("Broker exit commission estimation requires BROKER_LOTS_MT5 position.")
+
+    account_for_validation = account if isinstance(account, Account) else Account()
+    if not isinstance(account, Account):
+        # Metadata/currency validation only needs position metadata; avoid mutating
+        # caller state. account_currency defaults to None and is permitted when
+        # commission metadata is internally consistent.
+        account_for_validation.account_currency = None
+
+    commission_accounting = _get_position_commission_close_accounting(position, account_for_validation)
+    if not commission_accounting["has_commission_model"]:
+        return Decimal("0")
+
+    exit_commission = calculate_exit_commission(
+        position.volume_lots, commission_accounting["commission_model"]
+    )
+    if (
+        not isinstance(exit_commission, Decimal)
+        or isinstance(exit_commission, bool)
+        or not exit_commission.is_finite()
+        or exit_commission < 0
+    ):
+        raise ValueError("exit_commission_money must be a finite non-negative Decimal.")
+    return exit_commission
+
+
+def calculate_broker_estimated_exit_commission_money(
+    account: Account,
+) -> Decimal:
+    """Sum estimated unpaid exit commission across open broker positions.
+
+    Read-only. Returns Decimal("0") when no open positions carry commission
+    metadata. Corrupted/invalid commission metadata fails closed.
+    """
+    if not isinstance(account, Account):
+        raise ValueError("Account must be an Account.")
+
+    account_mode_before = getattr(account, "quantity_mode", None)
+    if account_mode_before is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("Account quantity_mode must be BROKER_LOTS_MT5.")
+
+    open_positions = getattr(account, "open_positions", None)
+    if not isinstance(open_positions, list):
+        raise ValueError("Account open_positions must be a list.")
+    closed_positions = getattr(account, "closed_positions", None)
+    if not isinstance(closed_positions, list):
+        raise ValueError("Account closed_positions must be a list.")
+
+    account_mode = validate_account_quantity_mode(account)
+    if account_mode is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("Account quantity_mode must be BROKER_LOTS_MT5.")
+    if getattr(account, "quantity_mode", None) != account_mode_before:
+        account.quantity_mode = account_mode_before
+        raise ValueError(
+            "Read-only broker exit commission calculation must not mutate account quantity_mode."
+        )
+
+    with localcontext() as decimal_ctx:
+        decimal_ctx.prec = 28
+        total = Decimal("0")
+        for position in open_positions:
+            total += estimate_broker_position_exit_commission_money(position, account)
+
+    if not total.is_finite() or total < 0:
+        raise ValueError("Estimated exit commission result must be a finite non-negative Decimal.")
+    return total
+
+
+def calculate_broker_liquidation_equity_money(
+    account: Account,
+    current_price,
+    ctx: MonetaryContext,
+) -> Decimal:
+    """Calculate broker liquidation equity using the approved 3.4.3d formula.
+
+    liquidation_equity =
+        account_balance
+        + total_unrealized_gross_pnl
+        - total_estimated_exit_commission
+
+    Entry commission has already been deducted from account balance and is never
+    deducted again. Only unpaid exit commission is reserved. Gross unrealized
+    P&L calculations are reused unchanged.
+    """
+    if not isinstance(account, Account):
+        raise ValueError("Account must be an Account.")
+
+    account_mode_before = getattr(account, "quantity_mode", None)
+    if account_mode_before is not QuantityMode.BROKER_LOTS_MT5:
+        raise ValueError("Account quantity_mode must be BROKER_LOTS_MT5.")
+
+    balance_dec = _validate_account_balance_decimal(account)
+    unrealized = calculate_broker_unrealized_pnl_money(account, current_price, ctx)
+    estimated_exit_commission = calculate_broker_estimated_exit_commission_money(account)
+
+    if getattr(account, "quantity_mode", None) != account_mode_before:
+        account.quantity_mode = account_mode_before
+        raise ValueError(
+            "Read-only broker liquidation equity calculation must not mutate account quantity_mode."
+        )
+
+    with localcontext() as decimal_ctx:
+        decimal_ctx.prec = 28
+        liquidation_equity = balance_dec + unrealized - estimated_exit_commission
+
+    if not liquidation_equity.is_finite():
+        raise ValueError("Liquidation equity result must be finite.")
+    return liquidation_equity
 
 
 def calculate_broker_equity_money(
@@ -1178,7 +1362,9 @@ def close_broker_position(
     """Close a broker-lot position and update account balance by monetary P&L.
 
     Uses canonical Position.volume_lots and risk.monetary.calculate_pnl_money().
-    Does not change legacy close_position() behavior or record schema.
+    pnl_money remains gross price P&L. Exit commission is deducted exactly once
+    at close when position commission metadata is present. Entry commission is
+    never deducted again.
     """
     if not isinstance(account, Account):
         raise ValueError("Account must be an Account.")
@@ -1203,8 +1389,50 @@ def close_broker_position(
     if position is None:
         raise ValueError("Position not found.")
 
-    # Validate target position and calculate P&L before any account mutation.
+    # Validate/calculate all accounting inputs before any account mutation.
     pnl_money = calculate_broker_position_pnl_money(position, exit_price_dec, ctx)
+    commission_accounting = _get_position_commission_close_accounting(position, account)
+
+    with localcontext() as decimal_ctx:
+        decimal_ctx.prec = 28
+        if not isinstance(pnl_money, Decimal) or not pnl_money.is_finite():
+            raise ValueError("pnl_money must be a finite Decimal.")
+
+        if not commission_accounting["has_commission_model"]:
+            entry_commission_money = None
+            exit_commission_money = None
+            total_commission_money = None
+            net_pnl_money = None
+            commission_currency = None
+            commission_basis = None
+            commission_rate = None
+        else:
+            model = commission_accounting["commission_model"]
+            entry_commission_money = commission_accounting["entry_commission_money"]
+            exit_commission_money = calculate_exit_commission(position.volume_lots, model)
+            if not isinstance(exit_commission_money, Decimal) or not exit_commission_money.is_finite() or exit_commission_money < 0:
+                raise ValueError("exit_commission_money must be a finite non-negative Decimal.")
+            total_commission_money = entry_commission_money + exit_commission_money
+            net_pnl_money = pnl_money - entry_commission_money - exit_commission_money
+            if not total_commission_money.is_finite() or total_commission_money < 0:
+                raise ValueError("total_commission_money must be a finite non-negative Decimal.")
+            if not net_pnl_money.is_finite():
+                raise ValueError("net_pnl_money must be a finite Decimal.")
+            commission_currency = commission_accounting["commission_currency"]
+            commission_basis = commission_accounting["commission_basis"]
+            commission_rate = commission_accounting["commission_rate"]
+
+        balance_dec = _validate_account_balance_decimal(account)
+        exit_commission_for_balance = (
+            Decimal("0") if exit_commission_money is None else exit_commission_money
+        )
+        new_balance_dec = balance_dec + pnl_money - exit_commission_for_balance
+        if not new_balance_dec.is_finite():
+            raise ValueError("Resulting account balance must be finite.")
+
+    new_balance = float(new_balance_dec)
+    if not math.isfinite(new_balance):
+        raise ValueError("Resulting account balance must be finite.")
 
     closed_record = {
         "position_id": position.position_id,
@@ -1218,6 +1446,13 @@ def close_broker_position(
         "quantity_mode": QuantityMode.BROKER_LOTS_MT5.value,
         "volume_lots": position.volume_lots,
         "pnl_money": pnl_money,
+        "entry_commission_money": entry_commission_money,
+        "exit_commission_money": exit_commission_money,
+        "total_commission_money": total_commission_money,
+        "net_pnl_money": net_pnl_money,
+        "commission_currency": commission_currency,
+        "commission_basis": commission_basis,
+        "commission_rate": commission_rate,
     }
 
     snapshot = {
@@ -1226,22 +1461,10 @@ def close_broker_position(
         "closed_positions": list(account.closed_positions),
         "quantity_mode": account.quantity_mode,
         "next_position_id": account.next_position_id,
+        "account_currency": getattr(account, "account_currency", None),
     }
 
     try:
-        with localcontext() as decimal_ctx:
-            decimal_ctx.prec = 28
-            balance_dec = Decimal(str(account.balance))
-            if not balance_dec.is_finite():
-                raise ValueError("Account balance must be a finite number.")
-            new_balance_dec = balance_dec + pnl_money
-            if not new_balance_dec.is_finite():
-                raise ValueError("Resulting account balance must be finite.")
-
-        new_balance = float(new_balance_dec)
-        if not math.isfinite(new_balance):
-            raise ValueError("Resulting account balance must be finite.")
-
         account.balance = new_balance
         account.open_positions.remove(position)
         account.closed_positions.append(closed_record)
@@ -1253,6 +1476,7 @@ def close_broker_position(
         account.closed_positions = snapshot["closed_positions"]
         account.quantity_mode = snapshot["quantity_mode"]
         account.next_position_id = snapshot["next_position_id"]
+        account.account_currency = snapshot["account_currency"]
         raise
 
     return pnl_money

@@ -20,6 +20,7 @@ from portfolio.account_manager import (
     open_broker_position,
     open_position,
 )
+from config.commission import CommissionBasis, CommissionModel
 from risk.monetary import MonetaryContext
 
 def test_calculate_buy_exit_prices():
@@ -421,6 +422,77 @@ def test_manage_broker_position_exit_sell_take_profit_and_stop_loss():
     assert sl["reason"] == "STOP_LOSS"
     assert sl["exit_price"] == 1.08100
     assert sl["pnl_money"] == Decimal("-1.00")
+
+
+@pytest.mark.parametrize(
+    "basis,expected_exit",
+    [
+        (CommissionBasis.PER_LOT_PER_SIDE, Decimal("0.35")),
+        (CommissionBasis.PER_LOT_ROUND_TRIP, Decimal("0.175")),
+    ],
+)
+def test_manage_broker_position_exit_commission_bearing_preserves_return_shape_and_accounting(
+    basis, expected_exit
+):
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=basis)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=Decimal("1.08000"),
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    balance_after_open = account.balance
+    entry_commission = Decimal("0.35") if basis is CommissionBasis.PER_LOT_PER_SIDE else Decimal("0.175")
+
+    result = manage_broker_position_exit(
+        account=account,
+        position_id=pos.position_id,
+        take_profit=1.08100,
+        candle_high=1.08150,
+        candle_low=1.08010,
+        ctx=BROKER_CTX,
+    )
+
+    gross_pnl = Decimal("10.00000")
+    expected_total = entry_commission + expected_exit
+    expected_net = gross_pnl - expected_total
+    assert result == {
+        "position_id": pos.position_id,
+        "exit_price": 1.08100,
+        "reason": "TAKE_PROFIT",
+        "pnl_money": gross_pnl,
+    }
+    assert set(result.keys()) == {"position_id", "exit_price", "reason", "pnl_money"}
+    assert isinstance(result["pnl_money"], Decimal)
+
+    assert account.open_positions == []
+    assert len(account.closed_positions) == 1
+    rec = account.closed_positions[0]
+    assert rec["pnl_money"] == gross_pnl
+    assert rec["entry_commission_money"] == entry_commission
+    assert rec["exit_commission_money"] == expected_exit
+    assert rec["total_commission_money"] == expected_total
+    assert rec["net_pnl_money"] == expected_net
+    assert rec["commission_currency"] == "USD"
+    assert rec["commission_basis"] == basis
+    assert rec["commission_rate"] == Decimal("3.5")
+    assert account.balance == pytest.approx(float(Decimal(str(balance_after_open)) + gross_pnl - expected_exit))
+
+    # Exit commission deducted once: position is gone and cannot be closed again.
+    with pytest.raises(ValueError, match="Position not found"):
+        manage_broker_position_exit(
+            account=account,
+            position_id=pos.position_id,
+            take_profit=1.08100,
+            candle_high=1.08150,
+            candle_low=1.08010,
+            ctx=BROKER_CTX,
+        )
 
 
 def test_manage_broker_position_exit_both_touched_prefers_stop_loss():

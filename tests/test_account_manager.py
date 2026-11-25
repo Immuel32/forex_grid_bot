@@ -935,6 +935,151 @@ def test_close_broker_position_rejects_invalid_account_or_mode():
         close_broker_position(account, pos.position_id, 1.08100, MonetaryContext(mode=QuantityMode.LEGACY_BASE_UNITS))
 
 
+@pytest.mark.parametrize(
+    "field,bad_value,match",
+    [
+        ("commission_basis", "PER_LOT_PER_SIDE", "invalid commission_basis|commission_basis must be a valid CommissionBasis"),
+        ("commission_rate", Decimal("-1"), "invalid commission_rate|commission rate must be greater than or equal to zero"),
+        ("entry_commission_money", Decimal("-0.01"), "invalid entry_commission_money|entry_commission_money must be greater than or equal to zero"),
+        ("exit_commission_money", Decimal("-0.01"), "invalid exit_commission_money|exit_commission_money must be greater than or equal to zero"),
+        ("total_commission_money", Decimal("999"), "inconsistent total_commission_money|total_commission_money must equal"),
+    ],
+)
+def test_close_broker_position_corrupted_commission_metadata_rejected_before_mutation(field, bad_value, match):
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    object.__setattr__(pos, field, bad_value)
+    pos_meta_before = (
+        pos.entry_commission_money,
+        pos.exit_commission_money,
+        pos.total_commission_money,
+        pos.commission_currency,
+        pos.commission_basis,
+        pos.commission_rate,
+        pos.volume_lots,
+    )
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match=match):
+        close_broker_position(account, pos.position_id, 1.08100, BROKER_CTX)
+    assert_account_unchanged(account, snap)
+    assert (
+        pos.entry_commission_money,
+        pos.exit_commission_money,
+        pos.total_commission_money,
+        pos.commission_currency,
+        pos.commission_basis,
+        pos.commission_rate,
+        pos.volume_lots,
+    ) == pos_meta_before
+
+
+def test_close_broker_position_invalid_commission_currency_rejected_before_mutation():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    object.__setattr__(pos, "commission_currency", "US")
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="invalid commission_currency|currency must be a 3-letter alphabetic currency code"):
+        close_broker_position(account, pos.position_id, 1.08100, BROKER_CTX)
+    assert_account_unchanged(account, snap)
+
+
+def test_close_broker_position_rollback_on_open_positions_remove_failure(monkeypatch):
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    snap = snapshot_account(account)
+
+    class FailingOpenPositions(list):
+        def remove(self, item):
+            raise RuntimeError("remove failed")
+
+    account.open_positions = FailingOpenPositions(account.open_positions)
+    with pytest.raises(RuntimeError, match="remove failed"):
+        close_broker_position(account, pos.position_id, 1.08100, BROKER_CTX)
+
+    assert_account_unchanged(account, snap)
+
+
+def test_close_broker_position_invalid_resulting_balance_fails_without_partial_mutation(monkeypatch):
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    snap = snapshot_account(account)
+    import portfolio.account_manager as am
+
+    class BadDecimal:
+        def is_finite(self):
+            return False
+        def __float__(self):
+            return float("nan")
+
+    monkeypatch.setattr(am, "calculate_exit_commission", lambda lots, model: BadDecimal())
+    with pytest.raises(ValueError, match="exit_commission_money must be a finite non-negative Decimal|Resulting account balance must be finite"):
+        close_broker_position(account, pos.position_id, 1.08100, BROKER_CTX)
+    assert_account_unchanged(account, snap)
+
+
+def test_close_broker_position_second_close_cannot_deduct_exit_commission_again():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    pnl = close_broker_position(account, pos.position_id, 1.08100, BROKER_CTX)
+    assert pnl == Decimal("10.00000")
+    balance_after_close = account.balance
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="Position not found"):
+        close_broker_position(account, pos.position_id, 1.08100, BROKER_CTX)
+    assert account.balance == balance_after_close
+    assert_account_unchanged(account, snap)
+
+
 def test_close_broker_position_rejects_legacy_account_without_mutation():
     account = create_account(1000.0)
     open_position(account, "BUY", 1.08000, 1000, 1.07900)
@@ -957,16 +1102,15 @@ def test_close_broker_position_rollback_on_closed_record_append_failure(monkeypa
 
     original_open_positions = list(account.open_positions)
     original_open_positions_ids = [p.position_id for p in account.open_positions]
-    original_closed_positions_list = account.closed_positions
     original_closed_contents = list(account.closed_positions)
     snap = {
         "balance": account.balance,
         "open_positions": list(account.open_positions),
         "open_positions_ids": [p.position_id for p in account.open_positions],
-        "closed_positions_list": account.closed_positions,
         "closed_positions_contents": list(account.closed_positions),
         "quantity_mode": account.quantity_mode,
         "next_position_id": account.next_position_id,
+        "account_currency": account.account_currency,
     }
 
     class FailingClosedPositions(list):
@@ -987,6 +1131,7 @@ def test_close_broker_position_rollback_on_closed_record_append_failure(monkeypa
     assert isinstance(account.closed_positions, list)
     assert account.quantity_mode == snap["quantity_mode"]
     assert account.next_position_id == snap["next_position_id"]
+    assert account.account_currency == snap["account_currency"]
     assert len(account.closed_positions) == 0
 
 
@@ -2187,9 +2332,69 @@ def test_open_broker_position_rejects_explicit_account_currency_conflict_before_
     ) == snap
 
 
-def test_close_broker_position_preserves_gross_pnl_and_entry_commission_scope():
+def test_close_broker_position_no_commission_model_preserves_behavior_and_schema():
+    account, pos = broker_account_with_position(action="BUY", entry=1.08000, lots=Decimal("0.01"), balance=1000.0)
+    snap_open = snapshot_account(account)
+    pnl = close_broker_position(account, pos.position_id, 1.08100, BROKER_CTX)
+
+    assert pnl == Decimal("1.00")
+    assert account.balance == pytest.approx(1001.0)
+    assert account.open_positions == []
+    assert len(account.closed_positions) == 1
+    rec = account.closed_positions[0]
+    assert rec["pnl_money"] == Decimal("1.00")
+    assert rec["entry_commission_money"] is None
+    assert rec["exit_commission_money"] is None
+    assert rec["total_commission_money"] is None
+    assert rec["net_pnl_money"] is None
+    assert rec["commission_currency"] is None
+    assert rec["commission_basis"] is None
+    assert rec["commission_rate"] is None
+    assert account.account_currency is None
+    assert snap_open["balance"] == 1000.0
+
+
+def test_close_broker_position_zero_rate_commission_distinguishable_and_net_equals_gross():
     account = create_account(1000.00, account_currency="USD")
-    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    model = CommissionModel(rate=Decimal("0"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=Decimal("1.08000"),
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert account.balance == pytest.approx(1000.0)
+
+    pnl = close_broker_position(account, pos.position_id, Decimal("1.08100"), BROKER_CTX)
+    assert pnl == Decimal("10.00000")
+    assert account.balance == pytest.approx(1010.0)
+    rec = account.closed_positions[0]
+    assert rec["pnl_money"] == Decimal("10.00000")
+    assert rec["entry_commission_money"] == Decimal("0")
+    assert rec["exit_commission_money"] == Decimal("0")
+    assert rec["total_commission_money"] == Decimal("0")
+    assert rec["net_pnl_money"] == Decimal("10.00000")
+    assert rec["commission_currency"] == "USD"
+    assert rec["commission_basis"] == CommissionBasis.PER_LOT_PER_SIDE
+    assert rec["commission_rate"] == Decimal("0")
+
+
+@pytest.mark.parametrize(
+    "basis,expected_entry,expected_exit",
+    [
+        (CommissionBasis.PER_LOT_PER_SIDE, Decimal("0.35"), Decimal("0.35")),
+        (CommissionBasis.PER_LOT_ROUND_TRIP, Decimal("0.175"), Decimal("0.175")),
+    ],
+)
+def test_close_broker_position_recomputes_exit_commission_from_metadata_not_stored_fields(
+    basis, expected_entry, expected_exit
+):
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=basis)
     pos = open_broker_position(
         account=account,
         action="BUY",
@@ -2201,22 +2406,485 @@ def test_close_broker_position_preserves_gross_pnl_and_entry_commission_scope():
         account_currency="USD",
     )
     balance_after_open = account.balance
-    assert balance_after_open == pytest.approx(999.65)
+    entry_commission = pos.entry_commission_money
+    assert entry_commission == expected_entry
+
+    # Internally consistent but stale opening-stage metadata: exit not yet finalized.
+    # Close must recompute exit from immutable rate/basis/canonical volume_lots.
+    object.__setattr__(pos, "exit_commission_money", Decimal("0"))
+    object.__setattr__(pos, "total_commission_money", entry_commission)
+    pos_meta_before = (
+        pos.entry_commission_money,
+        pos.exit_commission_money,
+        pos.total_commission_money,
+        pos.commission_currency,
+        pos.commission_basis,
+        pos.commission_rate,
+        pos.volume_lots,
+    )
 
     pnl = close_broker_position(account, pos.position_id, Decimal("1.08100"), BROKER_CTX)
 
+    expected_total = entry_commission + expected_exit
+    expected_net = pnl - entry_commission - expected_exit
     assert pnl == Decimal("10.00000")
-    assert account.balance == pytest.approx(1009.65)
-    assert account.open_positions == []
-    assert len(account.closed_positions) == 1
-    closed = account.closed_positions[0]
-    assert closed["pnl_money"] == Decimal("10.00000")
-    assert "net_pnl_money" not in closed
-    assert "entry_commission_money" not in closed
-    assert "exit_commission_money" not in closed
-    assert pos.entry_commission_money == Decimal("0.35")
-    assert pos.exit_commission_money == Decimal("0")
-    assert pos.total_commission_money == Decimal("0.35")
+    assert account.balance == pytest.approx(float(Decimal(str(balance_after_open)) + pnl - expected_exit))
+    rec = account.closed_positions[0]
+    assert rec["pnl_money"] == Decimal("10.00000")
+    assert rec["entry_commission_money"] == entry_commission
+    assert rec["exit_commission_money"] == expected_exit
+    assert rec["total_commission_money"] == expected_total
+    assert rec["net_pnl_money"] == expected_net
+    assert rec["commission_currency"] == "USD"
+    assert rec["commission_basis"] == basis
+    assert rec["commission_rate"] == Decimal("3.5")
+    assert (
+        pos.entry_commission_money,
+        pos.exit_commission_money,
+        pos.total_commission_money,
+        pos.commission_currency,
+        pos.commission_basis,
+        pos.commission_rate,
+        pos.volume_lots,
+    ) == pos_meta_before
+
+
+def test_close_broker_position_round_trip_exact_split():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("7"), currency="USD", basis=CommissionBasis.PER_LOT_ROUND_TRIP)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=Decimal("1.08000"),
+        volume_lots=Decimal("1.00"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert account.balance == pytest.approx(996.5)  # 3.5 entry
+
+    pnl = close_broker_position(account, pos.position_id, Decimal("1.08100"), BROKER_CTX)
+    assert pnl == Decimal("100.00000")
+    rec = account.closed_positions[0]
+    assert rec["entry_commission_money"] == Decimal("3.5")
+    assert rec["exit_commission_money"] == Decimal("3.5")
+    assert rec["total_commission_money"] == Decimal("7.0")
+    assert rec["entry_commission_money"] + rec["exit_commission_money"] == rec["total_commission_money"]
+    assert rec["net_pnl_money"] == Decimal("93.00000")
+    assert account.balance == pytest.approx(1093.0)
+
+
+def test_close_broker_position_spread_aware_gross_pnl_unchanged_and_exit_commission_deducted():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("2"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=Decimal("1.08020"),
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        reference_entry_bid=Decimal("1.08000"),
+        spread_at_entry=Decimal("0.00020"),
+        commission_model=model,
+        account_currency="USD",
+    )
+    assert account.balance == pytest.approx(999.80)  # 0.2 entry
+
+    pnl = close_broker_position(account, pos.position_id, Decimal("1.08100"), BROKER_CTX)
+    assert pnl == Decimal("8.0000000")  # gross spread-aware pnl unchanged
+    assert account.balance == pytest.approx(1007.60)  # +8 gross -0.2 exit
+    rec = account.closed_positions[0]
+    assert rec["pnl_money"] == Decimal("8.0000000")
+    assert rec["exit_commission_money"] == Decimal("0.2")
+    assert rec["total_commission_money"] == Decimal("0.4")
+    assert rec["net_pnl_money"] == Decimal("7.6000000")
+
+
+def test_close_broker_position_rejects_commission_currency_mismatch_before_mutation():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    # Corrupt account currency after open to simulate mismatch boundary.
+    account.account_currency = "EUR"
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="commission currency must match account currency"):
+        close_broker_position(account, pos.position_id, 1.08100, BROKER_CTX)
+    assert_account_unchanged(account, snap)
+    assert account.account_currency == "EUR"
+
+
+def test_close_broker_position_allows_missing_account_currency_with_valid_position_metadata():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    account.account_currency = None  # allowed by 3.4.3b.2a rule; do not infer
+    pnl = close_broker_position(account, pos.position_id, 1.08100, BROKER_CTX)
+    assert pnl == Decimal("10.00000")
+    assert account.account_currency is None
+    rec = account.closed_positions[0]
+    assert rec["commission_currency"] == "USD"
+    assert rec["exit_commission_money"] == Decimal("0.1")
+
+
+# --- Stage 3.4.3d.1: broker liquidation equity helpers ---
+
+
+from portfolio.account_manager import (
+    calculate_broker_estimated_exit_commission_money,
+    calculate_broker_liquidation_equity_money,
+    estimate_broker_position_exit_commission_money,
+)
+
+
+def test_broker_liquidation_equity_no_open_positions():
+    account = create_account(1000.00, account_currency="USD")
+    account.quantity_mode = QuantityMode.BROKER_LOTS_MT5
+    snap = snapshot_account(account)
+
+    assert calculate_broker_estimated_exit_commission_money(account) == Decimal("0")
+    assert calculate_broker_liquidation_equity_money(account, 1.08000, BROKER_CTX) == Decimal("1000.00")
+    assert calculate_broker_equity_money(account, 1.08000, BROKER_CTX) == Decimal("1000.00")
+    assert_account_unchanged(account, snap)
+
+
+def test_broker_liquidation_equity_positions_without_commission_metadata():
+    account = create_account(1000.00)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+    )
+    snap = snapshot_account(account)
+    gross = calculate_broker_position_pnl_money(pos, 1.08100, BROKER_CTX)
+    assert calculate_broker_estimated_exit_commission_money(account) == Decimal("0")
+    liquidation = calculate_broker_liquidation_equity_money(account, 1.08100, BROKER_CTX)
+    gross_equity = calculate_broker_equity_money(account, 1.08100, BROKER_CTX)
+    assert liquidation == gross_equity
+    assert liquidation == Decimal("1000.00") + gross
+    assert_account_unchanged(account, snap)
+
+
+@pytest.mark.parametrize(
+    "basis,expected_exit",
+    [
+        (CommissionBasis.PER_LOT_PER_SIDE, Decimal("0.35")),
+        (CommissionBasis.PER_LOT_ROUND_TRIP, Decimal("0.175")),
+    ],
+)
+def test_broker_liquidation_equity_commission_bearing_buy_both_bases(basis, expected_exit):
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=basis)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    balance_after_entry = Decimal(str(account.balance))
+    snap = snapshot_account(account)
+    gross = calculate_broker_position_pnl_money(pos, 1.08100, BROKER_CTX)
+    estimated_exit = estimate_broker_position_exit_commission_money(pos, account)
+    liquidation = calculate_broker_liquidation_equity_money(account, 1.08100, BROKER_CTX)
+    gross_equity = calculate_broker_equity_money(account, 1.08100, BROKER_CTX)
+
+    assert estimated_exit == expected_exit
+    assert calculate_broker_estimated_exit_commission_money(account) == expected_exit
+    assert liquidation == balance_after_entry + gross - expected_exit
+    assert gross_equity == balance_after_entry + gross
+    assert liquidation == gross_equity - expected_exit
+    assert_account_unchanged(account, snap)
+
+
+def test_broker_liquidation_equity_commission_bearing_sell():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="SELL",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.08100,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    balance_after_entry = Decimal(str(account.balance))
+    snap = snapshot_account(account)
+    gross = calculate_broker_position_pnl_money(pos, 1.07900, BROKER_CTX)
+    liquidation = calculate_broker_liquidation_equity_money(account, 1.07900, BROKER_CTX)
+    assert gross == Decimal("10.00000")
+    assert liquidation == balance_after_entry + gross - Decimal("0.35")
+    assert_account_unchanged(account, snap)
+
+
+def test_broker_liquidation_equity_zero_rate_commission_metadata_preserved():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("0"), currency="USD", basis=CommissionBasis.PER_LOT_ROUND_TRIP)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    snap = snapshot_account(account)
+    assert estimate_broker_position_exit_commission_money(pos, account) == Decimal("0")
+    assert calculate_broker_liquidation_equity_money(account, 1.08100, BROKER_CTX) == calculate_broker_equity_money(account, 1.08100, BROKER_CTX)
     assert pos.commission_currency == "USD"
-    assert pos.commission_basis == CommissionBasis.PER_LOT_PER_SIDE
-    assert pos.commission_rate == Decimal("3.5")
+    assert pos.commission_basis == CommissionBasis.PER_LOT_ROUND_TRIP
+    assert pos.commission_rate == Decimal("0")
+    assert_account_unchanged(account, snap)
+
+
+def test_broker_liquidation_equity_spread_aware_position():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("2"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=Decimal("1.08020"),
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        reference_entry_bid=Decimal("1.08000"),
+        spread_at_entry=Decimal("0.00020"),
+        commission_model=model,
+        account_currency="USD",
+    )
+    balance_after_entry = Decimal(str(account.balance))
+    snap = snapshot_account(account)
+    gross = calculate_broker_position_pnl_money(pos, Decimal("1.08100"), BROKER_CTX)
+    liquidation = calculate_broker_liquidation_equity_money(account, Decimal("1.08100"), BROKER_CTX)
+    assert gross == Decimal("8.0000000")
+    assert liquidation == balance_after_entry + gross - Decimal("0.2")
+    assert_account_unchanged(account, snap)
+
+
+def test_broker_liquidation_equity_multiple_open_positions():
+    account = create_account(2000.00, account_currency="USD")
+    model_a = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    model_b = CommissionModel(rate=Decimal("7"), currency="USD", basis=CommissionBasis.PER_LOT_ROUND_TRIP)
+    pos_a = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model_a,
+        account_currency="USD",
+    )
+    pos_b = open_broker_position(
+        account=account,
+        action="SELL",
+        entry_price=1.09000,
+        volume_lots=Decimal("0.20"),
+        stop_loss_price=1.09100,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model_b,
+        account_currency="USD",
+    )
+    pos_c = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.07000,
+        volume_lots=Decimal("0.05"),
+        stop_loss_price=1.06900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+    )
+    snap = snapshot_account(account)
+    gross_total = (
+        calculate_broker_position_pnl_money(pos_a, 1.08100, BROKER_CTX)
+        + calculate_broker_position_pnl_money(pos_b, 1.08900, BROKER_CTX)
+        + calculate_broker_position_pnl_money(pos_c, 1.07100, BROKER_CTX)
+    )
+    expected_exit = Decimal("0.35") + Decimal("0.70") + Decimal("0")
+    liquidation = calculate_broker_liquidation_equity_money(account, 1.08100, BROKER_CTX)
+    # Use one price for all positions in this single-symbol model call context where possible;
+    # here we validate total via explicit components using the same mark per position by calculating directly.
+    # Recompute with consistent per-position marks for API semantics: liquidation helper takes one current_price.
+    gross_same_mark = (
+        calculate_broker_position_pnl_money(pos_a, 1.08100, BROKER_CTX)
+        + calculate_broker_position_pnl_money(pos_b, 1.08100, BROKER_CTX)
+        + calculate_broker_position_pnl_money(pos_c, 1.08100, BROKER_CTX)
+    )
+    assert calculate_broker_estimated_exit_commission_money(account) == expected_exit
+    assert liquidation == Decimal(str(account.balance)) + gross_same_mark - expected_exit
+    assert liquidation != Decimal(str(account.balance)) + gross_total - expected_exit
+    assert_account_unchanged(account, snap)
+
+
+def test_broker_liquidation_equity_entry_commission_not_deducted_again():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("5"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    # Entry commission 0.5 deducted at open; balance 999.5. Exit reserve 0.5 only once.
+    assert account.balance == pytest.approx(999.5)
+    liquidation = calculate_broker_liquidation_equity_money(account, 1.08000, BROKER_CTX)
+    assert liquidation == Decimal("999.5") + Decimal("0") - Decimal("0.5")
+    assert liquidation == Decimal("999.0")
+
+
+def test_broker_liquidation_equity_estimated_exit_subtracted_exactly_once():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("2"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    snap = snapshot_account(account)
+    l1 = calculate_broker_liquidation_equity_money(account, 1.08100, BROKER_CTX)
+    l2 = calculate_broker_liquidation_equity_money(account, 1.08100, BROKER_CTX)
+    gross = calculate_broker_position_pnl_money(pos, 1.08100, BROKER_CTX)
+    assert l1 == l2
+    assert l1 == Decimal(str(account.balance)) + gross - Decimal("0.2")
+    assert l1 != Decimal(str(account.balance)) + gross - Decimal("0.4")
+    assert_account_unchanged(account, snap)
+
+
+def test_broker_liquidation_equity_corrupted_commission_metadata_fails_closed():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    object.__setattr__(pos, "commission_currency", "US")
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="invalid commission_currency|currency"):
+        calculate_broker_liquidation_equity_money(account, 1.08100, BROKER_CTX)
+    with pytest.raises(ValueError, match="invalid commission_currency|currency"):
+        estimate_broker_position_exit_commission_money(pos, account)
+    assert_account_unchanged(account, snap)
+
+
+def test_broker_liquidation_equity_account_currency_inconsistency_fails_closed():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    account.account_currency = "EUR"
+    snap = snapshot_account(account)
+    with pytest.raises(ValueError, match="commission currency must match account currency"):
+        calculate_broker_liquidation_equity_money(account, 1.08100, BROKER_CTX)
+    assert_account_unchanged(account, snap)
+    assert account.account_currency == "EUR"
+
+
+def test_existing_calculate_broker_equity_money_unchanged_with_commission_positions():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("3.5"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    pos = open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    snap = snapshot_account(account)
+    gross = calculate_broker_position_pnl_money(pos, 1.08100, BROKER_CTX)
+    equity = calculate_broker_equity_money(account, 1.08100, BROKER_CTX)
+    liquidation = calculate_broker_liquidation_equity_money(account, 1.08100, BROKER_CTX)
+    assert equity == Decimal(str(account.balance)) + gross
+    assert liquidation == equity - Decimal("0.35")
+    assert equity != liquidation
+    assert_account_unchanged(account, snap)
+
+
+def test_broker_liquidation_equity_read_only_no_mutation():
+    account = create_account(1000.00, account_currency="USD")
+    model = CommissionModel(rate=Decimal("1"), currency="USD", basis=CommissionBasis.PER_LOT_PER_SIDE)
+    open_broker_position(
+        account=account,
+        action="BUY",
+        entry_price=1.08000,
+        volume_lots=Decimal("0.10"),
+        stop_loss_price=1.07900,
+        broker_spec=EURUSDm_EXNESS_STANDARD_SPEC,
+        commission_model=model,
+        account_currency="USD",
+    )
+    snap = snapshot_account(account)
+    before = (
+        account.balance,
+        list(account.open_positions),
+        list(account.closed_positions),
+        account.next_position_id,
+        account.quantity_mode,
+        account.account_currency,
+    )
+    _ = calculate_broker_estimated_exit_commission_money(account)
+    _ = calculate_broker_liquidation_equity_money(account, 1.08100, BROKER_CTX)
+    _ = calculate_broker_equity_money(account, 1.08100, BROKER_CTX)
+    after = (
+        account.balance,
+        list(account.open_positions),
+        list(account.closed_positions),
+        account.next_position_id,
+        account.quantity_mode,
+        account.account_currency,
+    )
+    assert before == after
+    assert_account_unchanged(account, snap)
