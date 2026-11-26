@@ -4,6 +4,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 
 from config.broker_spec import BrokerSymbolSpec
+from brokers.mt5.provenance import BrokerSpecHandoff, resolve_broker_spec_handoff
 from config.commission import CommissionModel
 from config.instrument import EURUSD_SPEC, InstrumentSpec
 from config.quantity import QuantityMode
@@ -274,7 +275,7 @@ def _validate_broker_simulation_inputs(
 
 def run_broker_simulation(
     file_path: str,
-    broker_spec: BrokerSymbolSpec,
+    broker_spec: BrokerSymbolSpec | None = None,
     monetary_context: MonetaryContext | None = None,
     volume_lots: Decimal | None = None,
     daily_loss: Decimal | float = 0.0,
@@ -284,6 +285,7 @@ def run_broker_simulation(
     spread: Decimal | float | str | None = None,
     commission_model: CommissionModel | None = None,
     account_currency: str | None = None,
+    broker_spec_handoff: BrokerSpecHandoff | None = None,
 ) -> dict:
     """Run a broker-aware grid simulation for BROKER_LOTS_MT5 positions.
 
@@ -313,6 +315,16 @@ def run_broker_simulation(
       remaining_daily_risk_budget=DL-DD-RSE. Negative budgets block new entries;
       invalid expected runtime/data inputs fail closed for entries only.
     """
+    try:
+        resolved_handoff = resolve_broker_spec_handoff(
+            broker_spec=broker_spec,
+            broker_spec_handoff=broker_spec_handoff,
+        )
+    except Exception as exc:
+        raise ValueError("Conflicting or invalid broker spec handoff inputs.") from exc
+    if resolved_handoff is not None:
+        broker_spec = resolved_handoff.spec
+
     (
         monetary_context,
         daily_loss_dec,
@@ -361,7 +373,7 @@ def run_broker_simulation(
         instrument=instrument,
     )
 
-    starting_broker_order_count = len(simulated_broker_orders)
+    run_broker_orders = []
     signals_found = []
     exits_found = []
     # Legacy gross-realized daily-loss tracking is intentionally not used as the
@@ -516,7 +528,10 @@ def run_broker_simulation(
             instrument=instrument,
             grid_spacing_pips=grid_settings.grid_spacing_pips,
             remaining_daily_risk_budget=remaining_daily_risk_budget,
+            order_sink=run_broker_orders,
         )
+        if resolved_handoff is not None:
+            order_kwargs["broker_spec_handoff"] = resolved_handoff
         if spread_dec is not None:
             order_kwargs["spread_model"] = SpreadModel(spread_dec)
         if commission_model is not None:
@@ -525,7 +540,7 @@ def run_broker_simulation(
             order_kwargs["account_currency"] = normalized_account_currency
         place_simulated_broker_order(**order_kwargs)
 
-    broker_orders = simulated_broker_orders[starting_broker_order_count:]
+    broker_orders = run_broker_orders
     result = {
         "candles_processed": len(data),
         "grid_levels": grid_levels,
@@ -534,6 +549,12 @@ def run_broker_simulation(
         "exits": exits_found,
         "account": account,
     }
+    if resolved_handoff is not None:
+        result["broker_spec_provenance"] = {
+            "provenance": resolved_handoff.provenance,
+            "broker_verified": resolved_handoff.broker_verified,
+            "source": resolved_handoff.source,
+        }
     from analytics.performance import summarize_performance
 
     result["performance"] = summarize_performance(result)

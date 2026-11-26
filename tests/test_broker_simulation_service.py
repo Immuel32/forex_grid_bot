@@ -648,8 +648,9 @@ def test_broker_simulation_propagates_exit_processing_exception(tmp_path, monkey
     # and was replaced here with an injected failure before calling through.
     # The simulation should not fabricate results; prior account mutations are
     # governed by the lower-level exit contract (not whole-simulation atomicity).
-    assert len(simulated_broker_orders) == 1
-    assert simulated_broker_orders[0]["status"] == "SIMULATED"
+    # Run-local order sink means failed simulation orders are not appended to the
+    # module-global broker order collection.
+    assert simulated_broker_orders == []
 
 
 def test_broker_simulation_propagates_order_placement_exception(tmp_path, monkeypatch):
@@ -713,9 +714,10 @@ def test_broker_simulation_preserves_earlier_successful_exit_on_later_failure(tm
     # Documented behavior: whole simulation is not atomic. Earlier successful
     # broker exit committed through broker close path remains committed. The
     # later injected order failure occurs before appending a second order record.
+    # Run-local order sink means failed simulation result/orders are not returned,
+    # and no simulation-run broker orders are appended to the module-global collection.
     assert calls["n"] == 2
-    assert len(simulated_broker_orders) == 1
-    assert simulated_broker_orders[0]["status"] == "SIMULATED"
+    assert simulated_broker_orders == []
     assert simulated_orders == []
 
 
@@ -732,7 +734,101 @@ def test_broker_simulation_run_local_broker_order_slice(tmp_path):
     assert len(first["broker_orders"]) == 1
     assert len(second["broker_orders"]) == 1
     assert second["broker_orders"][0]["order_id"] != first["broker_orders"][0]["order_id"]
-    assert simulated_broker_orders[-1] is second["broker_orders"][0]
+    # Run-local capture: simulation results are isolated and do not append to the
+    # module-global broker order collection.
+    assert simulated_broker_orders == []
+
+
+def test_broker_simulation_sequential_runs_isolated_without_global_clear(tmp_path):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.0800, 1.0799], "high": [1.0801, 1.0799], "low": [1.0799, 1.0789], "close": [1.0800, 1.0795], "volume": [100, 120],
+        },
+    )
+    simulated_broker_orders.clear()
+    first = run_broker_simulation(**base_kwargs(path))
+    second = run_broker_simulation(**base_kwargs(path))
+    assert len(first["broker_orders"]) == 1
+    assert len(second["broker_orders"]) == 1
+    assert first["broker_orders"][0] is not second["broker_orders"][0]
+    assert first["broker_orders"][0]["order_id"] != second["broker_orders"][0]["order_id"]
+    assert all(o not in second["broker_orders"] for o in first["broker_orders"])
+    assert simulated_broker_orders == []
+
+
+def test_broker_simulation_ignores_preexisting_global_broker_orders(tmp_path):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.0800, 1.0799], "high": [1.0801, 1.0799], "low": [1.0799, 1.0789], "close": [1.0800, 1.0795], "volume": [100, 120],
+        },
+    )
+    sentinel = {
+        "order_id": 999999,
+        "quantity_mode": "BROKER_LOTS_MT5",
+        "volume_lots": Decimal("0.01"),
+        "action": "BUY",
+        "price": 1.2345,
+        "stop_loss": 1.2335,
+        "status": "SIMULATED",
+        "position_id": 999999,
+        "timestamp": "2000-01-01T00:00:00+00:00",
+    }
+    simulated_broker_orders.clear()
+    simulated_broker_orders.append(sentinel)
+    result = run_broker_simulation(**base_kwargs(path))
+    assert len(result["broker_orders"]) == 1
+    assert sentinel not in result["broker_orders"]
+    assert result["broker_orders"][0]["order_id"] != sentinel["order_id"]
+    assert simulated_broker_orders == [sentinel]
+
+
+def test_broker_simulation_failed_run_does_not_contaminate_next_success(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # BUY 1.0790
+                "2026-10-12T10:10:00Z",  # TP exit on 1.0790
+                "2026-10-12T10:15:00Z",  # setup for next candidate
+                "2026-10-12T10:20:00Z",  # fresh BUY 1.0780; injected order failure here
+            ],
+            "open":  [1.0800, 1.0799, 1.0795, 1.0785, 1.0783],
+            "high":  [1.0801, 1.0799, 1.0805, 1.0786, 1.0784],
+            "low":   [1.0799, 1.0789, 1.0792, 1.0782, 1.0779],
+            "close": [1.0800, 1.0795, 1.0802, 1.0784, 1.0782],
+            "volume": [100, 120, 110, 110, 110],
+        },
+    )
+
+    real_place = bss.place_simulated_broker_order
+    calls = {"n": 0}
+
+    def place_then_boom(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real_place(**kwargs)
+        raise RuntimeError("later order boom")
+
+    monkeypatch.setattr(bss, "place_simulated_broker_order", place_then_boom)
+    simulated_broker_orders.clear()
+    with pytest.raises(RuntimeError, match="later order boom"):
+        run_broker_simulation(**base_kwargs(path))
+    assert simulated_broker_orders == []
+
+    monkeypatch.setattr(bss, "place_simulated_broker_order", real_place)
+    success = run_broker_simulation(**base_kwargs(path))
+    assert len(success["broker_orders"]) >= 1
+    assert all(isinstance(o, dict) for o in success["broker_orders"])
+    # Failed run did not contaminate next successful result; simulation uses
+    # run-local capture and does not append run orders to global collection.
+    assert simulated_broker_orders == []
 
 
 def test_broker_simulation_spread_aware_buy_tp_uses_bid_reference_not_float_entry(tmp_path, monkeypatch):

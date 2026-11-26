@@ -10,6 +10,7 @@ from config.broker_spec import (
     is_volume_on_step,
     validate_volume_finite_and_positive,
 )
+from brokers.mt5.provenance import BrokerSpecHandoff, resolve_broker_spec_handoff
 from config.commission import (
     CommissionModel,
     calculate_entry_commission,
@@ -85,6 +86,7 @@ def _record_broker_order(
     status: str,
     position_id: int | None,
     rejection_reason: str | None = None,
+    order_sink: list | None = None,
 ) -> dict:
     order = {
         "order_id": next(_order_id_counter),
@@ -99,7 +101,8 @@ def _record_broker_order(
     }
     if rejection_reason is not None:
         order["rejection_reason"] = rejection_reason
-    simulated_broker_orders.append(order)
+    target = simulated_broker_orders if order_sink is None else order_sink
+    target.append(order)
     return order
 
 
@@ -110,6 +113,7 @@ def _reject_broker_order(
     volume_lots,
     stop_loss,
     rejection_reason: str,
+    order_sink: list | None = None,
 ) -> dict:
     return _record_broker_order(
         action=action,
@@ -119,6 +123,7 @@ def _reject_broker_order(
         status="REJECTED",
         position_id=None,
         rejection_reason=rejection_reason,
+        order_sink=order_sink,
     )
 
 
@@ -456,7 +461,8 @@ def place_simulated_broker_order(
     action,
     price,
     account,
-    broker_spec,
+    broker_spec=None,
+    broker_spec_handoff: BrokerSpecHandoff | None = None,
     quantity_mode=QuantityMode.BROKER_LOTS_MT5,
     volume_lots=None,
     daily_loss=0.0,
@@ -467,6 +473,7 @@ def place_simulated_broker_order(
     commission_model: CommissionModel | None = None,
     account_currency: str | None = None,
     remaining_daily_risk_budget: Decimal | float | int | None = None,
+    order_sink: list | None = None,
 ) -> dict:
     """Validate a broker-aware simulated order request and create a broker record.
 
@@ -475,6 +482,11 @@ def place_simulated_broker_order(
     - Spread-aware BUY entry fill = bid_to_ask(reference BID); SELL fill remains BID.
     - Stop-loss remains BID reference trigger; grid occupancy remains BID-based.
     - Spread-derived off-tick ASK prices are rejected deterministically.
+
+    Stage 8 additive provenance handoff:
+    - broker_spec_handoff may carry BrokerSymbolSpec + provenance.
+    - broker_spec remains accepted for compatibility.
+    - Conflicting spec/handoff inputs are rejected. No silent fallback.
     """
     # Best-effort normalization for record fields.
     record_action = action.upper() if isinstance(action, str) else str(action)
@@ -493,6 +505,7 @@ def place_simulated_broker_order(
             volume_lots=record_volume,
             stop_loss=record_stop_loss,
             rejection_reason=reason,
+            order_sink=order_sink,
         )
 
     try:
@@ -503,6 +516,17 @@ def place_simulated_broker_order(
 
     if not isinstance(account, Account):
         return reject("invalid_account_type")
+
+    try:
+        resolved_handoff = resolve_broker_spec_handoff(
+            broker_spec=broker_spec,
+            broker_spec_handoff=broker_spec_handoff,
+        )
+    except Exception:
+        return reject("invalid_broker_spec")
+
+    if resolved_handoff is not None:
+        broker_spec = resolved_handoff.spec
 
     if not isinstance(broker_spec, BrokerSymbolSpec):
         return reject("invalid_broker_spec")
@@ -909,6 +933,7 @@ def place_simulated_broker_order(
             volume_lots=record_volume,
             stop_loss=stop_loss_price,
             rejection_reason="position_open_failed",
+            order_sink=order_sink,
         )
     except Exception:
         # Unexpected error: rollback to prevent partial mutation, then propagate.
@@ -923,6 +948,7 @@ def place_simulated_broker_order(
             stop_loss=stop_loss_price,
             status="SIMULATED",
             position_id=position.position_id,
+            order_sink=order_sink,
         )
     except Exception:
         # Unexpected record-creation/insertion error after successful open:
@@ -931,13 +957,20 @@ def place_simulated_broker_order(
         _rollback_account_to_snapshot()
         raise
 
+    if resolved_handoff is not None:
+        # Additive, non-breaking provenance metadata.
+        order["broker_spec_provenance"] = resolved_handoff.provenance
+        order["broker_spec_broker_verified"] = resolved_handoff.broker_verified
+        order["broker_spec_source"] = resolved_handoff.source
+
     if order.get("volume_lots") != position.volume_lots:
         # Defensive consistency guard: internal inconsistency, not an expected
         # broker rejection. Roll back account and remove appended successful record
         # before propagating.
         _rollback_account_to_snapshot()
-        if simulated_broker_orders and simulated_broker_orders[-1] is order:
-            simulated_broker_orders.pop()
+        target = simulated_broker_orders if order_sink is None else order_sink
+        if target and target[-1] is order:
+            target.pop()
         raise RuntimeError(
             "Broker order record volume_lots does not match opened position volume_lots."
         )
