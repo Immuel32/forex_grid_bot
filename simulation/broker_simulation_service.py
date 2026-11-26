@@ -12,8 +12,14 @@ from config.settings import INITIAL_BALANCE, MAX_DAILY_LOSS_PERCENT
 from config.spread import SpreadModel
 from execution.order_manager import place_simulated_broker_order, simulated_broker_orders
 from market.data_service import load_market_data
-from simulation.errors import BrokerSimulationAnalyticsError, BrokerSimulationError
+from simulation.errors import (
+    BrokerSimulationAnalyticsError,
+    BrokerSimulationError,
+    BrokerSimulationResultIntegrityError,
+)
 from portfolio.account_manager import (
+    Account,
+    Position,
     _validate_account_balance_decimal,
     _validate_account_currency,
     calculate_broker_liquidation_equity_money,
@@ -276,6 +282,342 @@ def _validate_broker_simulation_inputs(
 
 def _is_successful_broker_order(order: object) -> bool:
     return isinstance(order, dict) and order.get("status") == "SIMULATED"
+
+
+def _result_integrity_error(
+    message: str,
+    *,
+    candles_processed: object,
+    orders_recorded: object,
+    exits_recorded: object,
+    completed_result: object,
+    original_error: Exception | None = None,
+) -> BrokerSimulationResultIntegrityError:
+    def _safe_int(value: object) -> int:
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    return BrokerSimulationResultIntegrityError(
+        message,
+        stage="result_validation",
+        candles_processed=_safe_int(candles_processed),
+        orders_recorded=_safe_int(orders_recorded),
+        exits_recorded=_safe_int(exits_recorded),
+        original_error=original_error,
+        completed_result=completed_result,
+    )
+
+
+def _validate_broker_simulation_result(result: object) -> None:
+    """Read-only structural/accounting-record validation for successful results.
+
+    This validator must not mutate account/portfolio state, recalculate financial
+    values, or call analytics/broker dependencies.
+    """
+    if not isinstance(result, dict):
+        raise _result_integrity_error(
+            "Broker simulation result must be a dict.",
+            candles_processed=0,
+            orders_recorded=0,
+            exits_recorded=0,
+            completed_result=result,
+        )
+
+    required_keys = (
+        "candles_processed",
+        "grid_levels",
+        "signals",
+        "broker_orders",
+        "exits",
+        "account",
+    )
+    missing = [key for key in required_keys if key not in result]
+    if missing:
+        raise _result_integrity_error(
+            f"Broker simulation result missing required fields: {', '.join(missing)}.",
+            candles_processed=result.get("candles_processed", 0),
+            orders_recorded=0,
+            exits_recorded=0,
+            completed_result=result,
+        )
+
+    candles_processed = result.get("candles_processed")
+    grid_levels = result.get("grid_levels")
+    signals = result.get("signals")
+    broker_orders = result.get("broker_orders")
+    exits = result.get("exits")
+    account = result.get("account")
+
+    if not isinstance(candles_processed, int) or isinstance(candles_processed, bool) or candles_processed < 0:
+        raise _result_integrity_error(
+            "Broker simulation result candles_processed must be a non-negative int.",
+            candles_processed=0,
+            orders_recorded=0,
+            exits_recorded=0,
+            completed_result=result,
+        )
+
+    for name, value in (
+        ("grid_levels", grid_levels),
+        ("signals", signals),
+        ("broker_orders", broker_orders),
+        ("exits", exits),
+    ):
+        if not isinstance(value, list):
+            raise _result_integrity_error(
+                f"Broker simulation result {name} must be a list.",
+                candles_processed=candles_processed,
+                orders_recorded=0,
+                exits_recorded=0,
+                completed_result=result,
+            )
+
+    if not isinstance(account, Account):
+        raise _result_integrity_error(
+            "Broker simulation result account must be an Account.",
+            candles_processed=candles_processed,
+            orders_recorded=0,
+            exits_recorded=0,
+            completed_result=result,
+        )
+
+    open_positions = getattr(account, "open_positions", None)
+    closed_positions = getattr(account, "closed_positions", None)
+    if not isinstance(open_positions, list):
+        raise _result_integrity_error(
+            "Broker simulation account open_positions must be a list.",
+            candles_processed=candles_processed,
+            orders_recorded=0,
+            exits_recorded=0,
+            completed_result=result,
+        )
+    if not isinstance(closed_positions, list):
+        raise _result_integrity_error(
+            "Broker simulation account closed_positions must be a list.",
+            candles_processed=candles_processed,
+            orders_recorded=0,
+            exits_recorded=0,
+            completed_result=result,
+        )
+
+    simulated_orders: list[dict] = []
+    for idx, order in enumerate(broker_orders):
+        if not isinstance(order, dict):
+            raise _result_integrity_error(
+                f"Broker simulation broker_orders[{idx}] must be a dict.",
+                candles_processed=candles_processed,
+                orders_recorded=0,
+                exits_recorded=len(exits),
+                completed_result=result,
+            )
+        status = order.get("status")
+        if not isinstance(status, str):
+            raise _result_integrity_error(
+                f"Broker simulation broker_orders[{idx}] status must be a str.",
+                candles_processed=candles_processed,
+                orders_recorded=0,
+                exits_recorded=len(exits),
+                completed_result=result,
+            )
+        if status == "SIMULATED":
+            simulated_orders.append(order)
+
+    orders_recorded = len(simulated_orders)
+    exits_recorded = len(exits)
+
+    simulated_position_ids: list[int] = []
+    for idx, order in enumerate(simulated_orders):
+        position_id = order.get("position_id")
+        if not isinstance(position_id, int) or isinstance(position_id, bool):
+            raise _result_integrity_error(
+                f"SIMULATED broker_orders[{idx}] position_id must be an int.",
+                candles_processed=candles_processed,
+                orders_recorded=orders_recorded,
+                exits_recorded=exits_recorded,
+                completed_result=result,
+            )
+        simulated_position_ids.append(position_id)
+    if len(set(simulated_position_ids)) != len(simulated_position_ids):
+        raise _result_integrity_error(
+            "SIMULATED broker orders contain duplicate position_id values.",
+            candles_processed=candles_processed,
+            orders_recorded=orders_recorded,
+            exits_recorded=exits_recorded,
+            completed_result=result,
+        )
+
+    open_position_ids: list[int] = []
+    for idx, position in enumerate(open_positions):
+        if not isinstance(position, Position):
+            raise _result_integrity_error(
+                f"Account open_positions[{idx}] must be a Position.",
+                candles_processed=candles_processed,
+                orders_recorded=orders_recorded,
+                exits_recorded=exits_recorded,
+                completed_result=result,
+            )
+        position_id = getattr(position, "position_id", None)
+        if not isinstance(position_id, int) or isinstance(position_id, bool):
+            raise _result_integrity_error(
+                f"Account open_positions[{idx}] position_id must be an int.",
+                candles_processed=candles_processed,
+                orders_recorded=orders_recorded,
+                exits_recorded=exits_recorded,
+                completed_result=result,
+            )
+        if getattr(position, "quantity_mode", None) is not QuantityMode.BROKER_LOTS_MT5:
+            raise _result_integrity_error(
+                f"Account open_positions[{idx}] must be BROKER_LOTS_MT5.",
+                candles_processed=candles_processed,
+                orders_recorded=orders_recorded,
+                exits_recorded=exits_recorded,
+                completed_result=result,
+            )
+        open_position_ids.append(position_id)
+    if len(set(open_position_ids)) != len(open_position_ids):
+        raise _result_integrity_error(
+            "Account open_positions contain duplicate position_id values.",
+            candles_processed=candles_processed,
+            orders_recorded=orders_recorded,
+            exits_recorded=exits_recorded,
+            completed_result=result,
+        )
+
+    closed_position_ids: list[int] = []
+    for idx, record in enumerate(closed_positions):
+        if not isinstance(record, dict):
+            raise _result_integrity_error(
+                f"Account closed_positions[{idx}] must be a dict.",
+                candles_processed=candles_processed,
+                orders_recorded=orders_recorded,
+                exits_recorded=exits_recorded,
+                completed_result=result,
+            )
+        position_id = record.get("position_id")
+        if not isinstance(position_id, int) or isinstance(position_id, bool):
+            raise _result_integrity_error(
+                f"Account closed_positions[{idx}] position_id must be an int.",
+                candles_processed=candles_processed,
+                orders_recorded=orders_recorded,
+                exits_recorded=exits_recorded,
+                completed_result=result,
+            )
+        quantity_mode = record.get("quantity_mode")
+        if quantity_mode != QuantityMode.BROKER_LOTS_MT5.value:
+            raise _result_integrity_error(
+                f"Account closed_positions[{idx}] quantity_mode must be BROKER_LOTS_MT5.",
+                candles_processed=candles_processed,
+                orders_recorded=orders_recorded,
+                exits_recorded=exits_recorded,
+                completed_result=result,
+            )
+        closed_position_ids.append(position_id)
+    if len(set(closed_position_ids)) != len(closed_position_ids):
+        raise _result_integrity_error(
+            "Account closed_positions contain duplicate position_id values.",
+            candles_processed=candles_processed,
+            orders_recorded=orders_recorded,
+            exits_recorded=exits_recorded,
+            completed_result=result,
+        )
+
+    open_id_set = set(open_position_ids)
+    closed_id_set = set(closed_position_ids)
+    if open_id_set.intersection(closed_id_set):
+        raise _result_integrity_error(
+            "Account position_id appears in both open_positions and closed_positions.",
+            candles_processed=candles_processed,
+            orders_recorded=orders_recorded,
+            exits_recorded=exits_recorded,
+            completed_result=result,
+        )
+
+    exit_position_ids: list[int] = []
+    for idx, exit_record in enumerate(exits):
+        if not isinstance(exit_record, dict):
+            raise _result_integrity_error(
+                f"Broker simulation exits[{idx}] must be a dict.",
+                candles_processed=candles_processed,
+                orders_recorded=orders_recorded,
+                exits_recorded=exits_recorded,
+                completed_result=result,
+            )
+        position_id = exit_record.get("position_id")
+        if not isinstance(position_id, int) or isinstance(position_id, bool):
+            raise _result_integrity_error(
+                f"Broker simulation exits[{idx}] position_id must be an int.",
+                candles_processed=candles_processed,
+                orders_recorded=orders_recorded,
+                exits_recorded=exits_recorded,
+                completed_result=result,
+            )
+        for field in ("exit_price", "reason", "pnl_money", "time"):
+            if field not in exit_record:
+                raise _result_integrity_error(
+                    f"Broker simulation exits[{idx}] missing required field '{field}'.",
+                    candles_processed=candles_processed,
+                    orders_recorded=orders_recorded,
+                    exits_recorded=exits_recorded,
+                    completed_result=result,
+                )
+        exit_position_ids.append(position_id)
+    if len(set(exit_position_ids)) != len(exit_position_ids):
+        raise _result_integrity_error(
+            "Broker simulation exits contain duplicate position_id values.",
+            candles_processed=candles_processed,
+            orders_recorded=orders_recorded,
+            exits_recorded=exits_recorded,
+            completed_result=result,
+        )
+
+    exit_id_set = set(exit_position_ids)
+    unknown_exit_ids = exit_id_set.difference(closed_id_set)
+    if unknown_exit_ids:
+        raise _result_integrity_error(
+            "Broker simulation exits reference position_id values not present in closed_positions.",
+            candles_processed=candles_processed,
+            orders_recorded=orders_recorded,
+            exits_recorded=exits_recorded,
+            completed_result=result,
+        )
+
+    if len(exits) != len(closed_positions):
+        raise _result_integrity_error(
+            "Broker simulation exits count does not match account closed_positions count.",
+            candles_processed=candles_processed,
+            orders_recorded=orders_recorded,
+            exits_recorded=exits_recorded,
+            completed_result=result,
+        )
+
+    closed_without_exit = closed_id_set.difference(exit_id_set)
+    if closed_without_exit:
+        raise _result_integrity_error(
+            "Account closed_positions contain position_id values missing from exits.",
+            candles_processed=candles_processed,
+            orders_recorded=orders_recorded,
+            exits_recorded=exits_recorded,
+            completed_result=result,
+        )
+
+    simulated_id_set = set(simulated_position_ids)
+    account_position_ids = open_id_set.union(closed_id_set)
+    if account_position_ids != simulated_id_set:
+        raise _result_integrity_error(
+            "SIMULATED broker order position IDs do not match account open/closed position IDs.",
+            candles_processed=candles_processed,
+            orders_recorded=orders_recorded,
+            exits_recorded=exits_recorded,
+            completed_result=result,
+        )
+
+    if orders_recorded != len(open_positions) + len(closed_positions):
+        raise _result_integrity_error(
+            "Successful SIMULATED order count does not match account open+closed position count.",
+            candles_processed=candles_processed,
+            orders_recorded=orders_recorded,
+            exits_recorded=exits_recorded,
+            completed_result=result,
+        )
 
 
 def run_broker_simulation(
@@ -607,6 +949,22 @@ def run_broker_simulation(
                 "broker_verified": resolved_handoff.broker_verified,
                 "source": resolved_handoff.source,
             }
+
+        stage = "result_validation"
+        try:
+            _validate_broker_simulation_result(result)
+        except BrokerSimulationResultIntegrityError:
+            raise
+        except Exception as exc:
+            raise BrokerSimulationResultIntegrityError(
+                f"Broker simulation result validation failed: {exc}",
+                stage="result_validation",
+                candles_processed=len(data),
+                orders_recorded=_successful_orders_count(),
+                exits_recorded=len(exits_found),
+                original_error=exc,
+                completed_result=result,
+            ) from exc
 
         stage = "analytics"
         from analytics.performance import summarize_performance

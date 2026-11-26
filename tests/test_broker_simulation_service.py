@@ -8,8 +8,15 @@ from config.instrument import EURUSD_SPEC
 from config.quantity import QuantityMode
 from execution.order_manager import simulated_broker_orders, simulated_orders
 from risk.monetary import MonetaryContext
-from simulation.broker_simulation_service import run_broker_simulation
-from simulation.errors import BrokerSimulationAnalyticsError, BrokerSimulationError
+from simulation.broker_simulation_service import (
+    _validate_broker_simulation_result,
+    run_broker_simulation,
+)
+from simulation.errors import (
+    BrokerSimulationAnalyticsError,
+    BrokerSimulationError,
+    BrokerSimulationResultIntegrityError,
+)
 from config.commission import CommissionBasis, CommissionModel
 from portfolio.account_manager import create_account
 
@@ -1964,3 +1971,337 @@ def test_d443_overnight_rollover_realistic_includes_open_position(tmp_path):
     assert any(o["status"] == "SIMULATED" for o in result["broker_orders"])
     assert any(e["reason"] == "TAKE_PROFIT" for e in result["exits"])
     assert {"candles_processed", "grid_levels", "signals", "broker_orders", "exits", "account"}.issubset(result.keys())
+
+# ---------------------------------------------------------------------------
+# Stage 9 Phase 4.1: successful result integrity validation
+# ---------------------------------------------------------------------------
+
+
+def _snapshot_account_state(account):
+    return {
+        "balance": account.balance,
+        "next_position_id": account.next_position_id,
+        "quantity_mode": account.quantity_mode,
+        "account_currency": account.account_currency,
+        "open_positions_len": len(account.open_positions),
+        "closed_positions_len": len(account.closed_positions),
+        "open_position_ids": [p.position_id for p in account.open_positions],
+        "closed_position_ids": [r.get("position_id") for r in account.closed_positions],
+        "open_positions": list(account.open_positions),
+        "closed_positions": list(account.closed_positions),
+    }
+
+
+def test_result_integrity_valid_result_passes(tmp_path):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0799, 1.0795],
+            "high": [1.0801, 1.0799, 1.0805],
+            "low": [1.0799, 1.0789, 1.0792],
+            "close": [1.0800, 1.0795, 1.0802],
+            "volume": [100, 120, 110],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path))
+    _validate_broker_simulation_result({k: v for k, v in result.items() if k != "performance"})
+    assert result["performance"]
+
+
+def test_result_integrity_inconsistent_successful_order_position_relationship(tmp_path):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.0800, 1.0799],
+            "high": [1.0801, 1.0799],
+            "low": [1.0799, 1.0789],
+            "close": [1.0800, 1.0795],
+            "volume": [100, 120],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path))
+    tampered = dict(result)
+    tampered["broker_orders"] = [dict(result["broker_orders"][0])]
+    tampered["broker_orders"][0]["status"] = "REJECTED"
+    with pytest.raises(BrokerSimulationResultIntegrityError) as excinfo:
+        _validate_broker_simulation_result(tampered)
+    err = excinfo.value
+    assert err.stage == "result_validation"
+    assert err.completed_result is tampered
+
+
+def test_result_integrity_missing_exit_record_rejected(tmp_path):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0799, 1.0795],
+            "high": [1.0801, 1.0799, 1.0805],
+            "low": [1.0799, 1.0789, 1.0792],
+            "close": [1.0800, 1.0795, 1.0802],
+            "volume": [100, 120, 110],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path))
+    tampered = dict(result)
+    tampered["exits"] = []
+    with pytest.raises(BrokerSimulationResultIntegrityError) as excinfo:
+        _validate_broker_simulation_result(tampered)
+    assert "exits" in str(excinfo.value).lower() or "closed_positions" in str(excinfo.value).lower()
+
+
+def test_result_integrity_duplicated_exit_record_rejected(tmp_path):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0799, 1.0795],
+            "high": [1.0801, 1.0799, 1.0805],
+            "low": [1.0799, 1.0789, 1.0792],
+            "close": [1.0800, 1.0795, 1.0802],
+            "volume": [100, 120, 110],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path))
+    tampered = dict(result)
+    tampered["exits"] = [dict(result["exits"][0]), dict(result["exits"][0])]
+    with pytest.raises(BrokerSimulationResultIntegrityError) as excinfo:
+        _validate_broker_simulation_result(tampered)
+    assert "duplicate" in str(excinfo.value).lower()
+
+
+def test_result_integrity_exit_referencing_nonexistent_closed_position_rejected(tmp_path):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0799, 1.0795],
+            "high": [1.0801, 1.0799, 1.0805],
+            "low": [1.0799, 1.0789, 1.0792],
+            "close": [1.0800, 1.0795, 1.0802],
+            "volume": [100, 120, 110],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path))
+    tampered = dict(result)
+    tampered["exits"] = [dict(result["exits"][0])]
+    tampered["exits"][0]["position_id"] = 999999
+    with pytest.raises(BrokerSimulationResultIntegrityError) as excinfo:
+        _validate_broker_simulation_result(tampered)
+    assert "not present in closed_positions" in str(excinfo.value)
+
+
+def test_result_integrity_malformed_result_structure_rejected():
+    with pytest.raises(BrokerSimulationResultIntegrityError):
+        _validate_broker_simulation_result(["not", "a", "dict"])
+    with pytest.raises(BrokerSimulationResultIntegrityError):
+        _validate_broker_simulation_result({"candles_processed": 1})
+
+
+def test_result_integrity_analytics_not_called_on_failure(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.0800, 1.0799],
+            "high": [1.0801, 1.0799],
+            "low": [1.0799, 1.0789],
+            "close": [1.0800, 1.0795],
+            "volume": [100, 120],
+        },
+    )
+    calls = {"n": 0}
+
+    def fake_perf(_result):
+        calls["n"] += 1
+        return {"should_not": "run"}
+
+    monkeypatch.setattr("analytics.performance.summarize_performance", fake_perf)
+
+    real_validate = bss._validate_broker_simulation_result
+
+    def fail_validate(result):
+        real_validate(result)
+        raise bss.BrokerSimulationResultIntegrityError(
+            "injected integrity failure",
+            stage="result_validation",
+            candles_processed=result["candles_processed"],
+            orders_recorded=sum(1 for o in result["broker_orders"] if o.get("status") == "SIMULATED"),
+            exits_recorded=len(result["exits"]),
+            completed_result=result,
+        )
+
+    monkeypatch.setattr(bss, "_validate_broker_simulation_result", fail_validate)
+    with pytest.raises(BrokerSimulationResultIntegrityError) as excinfo:
+        run_broker_simulation(**base_kwargs(path))
+    assert excinfo.value.stage == "result_validation"
+    assert calls["n"] == 0
+
+
+def test_result_integrity_validation_does_not_mutate_state(tmp_path):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0799, 1.0795],
+            "high": [1.0801, 1.0799, 1.0805],
+            "low": [1.0799, 1.0789, 1.0792],
+            "close": [1.0800, 1.0795, 1.0802],
+            "volume": [100, 120, 110],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path))
+    pre_analytics_result = {k: v for k, v in result.items() if k != "performance"}
+    account = pre_analytics_result["account"]
+    before = _snapshot_account_state(account)
+    open_ids = tuple(id(p) for p in account.open_positions)
+    closed_ids = tuple(id(r) for r in account.closed_positions)
+    broker_orders_id = id(pre_analytics_result["broker_orders"])
+    exits_id = id(pre_analytics_result["exits"])
+
+    _validate_broker_simulation_result(pre_analytics_result)
+
+    after = _snapshot_account_state(account)
+    assert after["balance"] == before["balance"]
+    assert after["next_position_id"] == before["next_position_id"]
+    assert after["quantity_mode"] == before["quantity_mode"]
+    assert after["account_currency"] == before["account_currency"]
+    assert after["open_position_ids"] == before["open_position_ids"]
+    assert after["closed_position_ids"] == before["closed_position_ids"]
+    assert [id(p) for p in account.open_positions] == list(open_ids)
+    assert [id(r) for r in account.closed_positions] == list(closed_ids)
+    assert id(pre_analytics_result["broker_orders"]) == broker_orders_id
+    assert id(pre_analytics_result["exits"]) == exits_id
+    for before_rec, after_rec in zip(before["closed_positions"], account.closed_positions):
+        assert after_rec.get("pnl_money") == before_rec.get("pnl_money")
+        assert after_rec.get("entry_commission_money") == before_rec.get("entry_commission_money")
+        assert after_rec.get("exit_commission_money") == before_rec.get("exit_commission_money")
+        assert after_rec.get("total_commission_money") == before_rec.get("total_commission_money")
+        assert after_rec.get("net_pnl_money") == before_rec.get("net_pnl_money")
+
+
+def test_result_integrity_rejected_orders_excluded_from_success_count(tmp_path):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.0800, 1.0799],
+            "high": [1.0801, 1.0799],
+            "low": [1.0799, 1.0789],
+            "close": [1.0800, 1.0795],
+            "volume": [100, 120],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path))
+    tampered = dict(result)
+    tampered["broker_orders"] = [dict(result["broker_orders"][0]), {
+        "order_id": 9999,
+        "status": "REJECTED",
+        "position_id": None,
+        "rejection_reason": "test",
+    }]
+    _validate_broker_simulation_result({k: v for k, v in tampered.items() if k != "performance"})
+
+
+def test_result_integrity_production_path_detects_inconsistency(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0799, 1.0795],
+            "high": [1.0801, 1.0799, 1.0805],
+            "low": [1.0799, 1.0789, 1.0792],
+            "close": [1.0800, 1.0795, 1.0802],
+            "volume": [100, 120, 110],
+        },
+    )
+
+    perf_calls = {"n": 0}
+
+    def fake_perf(_result):
+        perf_calls["n"] += 1
+        return {"should_not": "run"}
+
+    monkeypatch.setattr("analytics.performance.summarize_performance", fake_perf)
+
+    real_validate = bss._validate_broker_simulation_result
+    validate_calls = {"n": 0}
+
+    def tamper_then_validate(result):
+        validate_calls["n"] += 1
+        # Controlled inconsistency at validation boundary: remove an exit record
+        # from a real constructed result before invoking the real validator.
+        result["exits"] = []
+        return real_validate(result)
+
+    monkeypatch.setattr(bss, "_validate_broker_simulation_result", tamper_then_validate)
+
+    with pytest.raises(BrokerSimulationResultIntegrityError) as excinfo:
+        run_broker_simulation(**base_kwargs(path))
+
+    err = excinfo.value
+    assert validate_calls["n"] == 1
+    assert err.stage == "result_validation"
+    assert perf_calls["n"] == 0
+    assert isinstance(err.completed_result, dict)
+    assert err.completed_result["exits"] == []
+
+
+def test_result_integrity_completed_result_preserves_non_dict_object():
+    sentinel = ["not", "a", "dict"]
+    with pytest.raises(BrokerSimulationResultIntegrityError) as excinfo:
+        _validate_broker_simulation_result(sentinel)
+    err = excinfo.value
+    assert err.completed_result is sentinel
+
+
+def test_result_integrity_accepts_legitimate_empty_simulation(tmp_path):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.0800, 1.0800],
+            "high": [1.0801, 1.0801],
+            "low": [1.0799, 1.0799],
+            "close": [1.0800, 1.0800],
+            "volume": [100, 120],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path))
+    assert result["broker_orders"] == []
+    assert result["exits"] == []
+    assert result["account"].open_positions == []
+    assert result["account"].closed_positions == []
+    _validate_broker_simulation_result({k: v for k, v in result.items() if k != "performance"})
+    assert result["performance"]["trade_statistics"]["total_closed_trades"] == 0
+
+
+def test_result_integrity_accepts_legitimate_open_and_closed_positions(tmp_path):
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # BUY 1.0790
+                "2026-10-12T10:10:00Z",  # TP at 1.0800 closes first position
+                "2026-10-12T10:15:00Z",  # BUY 1.0790 re-entry, remains open
+            ],
+            "open": [1.0800, 1.0799, 1.0798, 1.0795],
+            "high": [1.0801, 1.0799, 1.0801, 1.0796],
+            "low": [1.0799, 1.0789, 1.0795, 1.0789],
+            "close": [1.0800, 1.0795, 1.0800, 1.0793],
+            "volume": [100, 120, 110, 110],
+        },
+    )
+    result = run_broker_simulation(**base_kwargs(path))
+    assert len(result["account"].closed_positions) >= 1
+    assert len(result["account"].open_positions) >= 1
+    pre_analytics = {k: v for k, v in result.items() if k != "performance"}
+    _validate_broker_simulation_result(pre_analytics)
+    assert result["performance"]

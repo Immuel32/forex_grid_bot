@@ -135,3 +135,51 @@ class BrokerSimulationAnalyticsError(BrokerSimulationError):
         }:
             raise AttributeError(f"{type(self).__name__}.{name} is read-only")
         super().__setattr__(name, value)
+
+
+class BrokerSimulationResultIntegrityError(BrokerSimulationError):
+    """Successful simulation result failed structural/accounting-record validation.
+
+    The completed simulation result is attached for diagnostics. It represents the
+    pre-analytics result that did not pass integrity validation; analytics were not
+    computed and no success-shaped result is returned.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str = "result_validation",
+        candles_processed: int,
+        orders_recorded: int,
+        exits_recorded: int,
+        original_error: Exception | None = None,
+        completed_result: Any | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            stage=stage,
+            candles_processed=candles_processed,
+            orders_recorded=orders_recorded,
+            exits_recorded=exits_recorded,
+            original_error=original_error,
+        )
+        self._completed_result = completed_result
+
+    @property
+    def completed_result(self) -> Any | None:
+        """Live pre-analytics simulation result for diagnostics only.
+
+        This property intentionally returns the original result object
+        (no deep copy) to avoid changing execution behavior or result structure.
+        Callers must treat it as read-only diagnostic data and must not mutate it.
+        """
+        return self._completed_result
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if hasattr(self, "_completed_result") and name in {
+            "completed_result",
+            "_completed_result",
+        }:
+            raise AttributeError(f"{type(self).__name__}.{name} is read-only")
+        super().__setattr__(name, value)
