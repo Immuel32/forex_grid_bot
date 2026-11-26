@@ -82,6 +82,24 @@ def test_detect_crossing_rejects_invalid_grid_levels(invalid_level):
             grid_levels,
         )
 
+
+@pytest.mark.parametrize(
+    "grid_levels",
+    [
+        [1.07900, 1.08000, 1.07900],
+        [1.07900, 1.07900, 1.08000],
+    ],
+)
+def test_detect_crossing_rejects_duplicate_grid_levels(grid_levels):
+    with pytest.raises(ValueError, match="Grid levels must not contain duplicate prices"):
+        detect_grid_crossing(1.08050, 1.07850, grid_levels)
+
+
+def test_detect_crossing_accepts_unique_unsorted_levels():
+    result = detect_grid_crossing(1.08150, 1.07850, [1.08100, 1.07900, 1.08000])
+
+    assert result == [1.08100, 1.08000, 1.07900]
+
 def test_generate_buy_signals():
     signals = generate_grid_signals(
         1.08050,
@@ -114,6 +132,18 @@ def test_generate_no_signals():
     )
 
     assert signals == []
+
+
+@pytest.mark.parametrize(
+    "grid_levels",
+    [
+        [1.07900, 1.08000, 1.07900],
+        [1.07900, 1.07900, 1.08000],
+    ],
+)
+def test_generate_grid_signals_rejects_duplicate_grid_levels(grid_levels):
+    with pytest.raises(ValueError, match="Grid levels must not contain duplicate prices"):
+        generate_grid_signals(1.08050, 1.07850, grid_levels)
 
 def test_crossing_when_price_lands_exactly_on_grid_level():
     # A level counts as crossed when the current price lands on it.
@@ -220,6 +250,30 @@ def test_find_nearest_rejects_invalid_grid_levels(invalid_level):
             grid_levels,
         )
 
+
+@pytest.mark.parametrize(
+    "grid_levels",
+    [
+        [1.07900, 1.08000, 1.07900],
+        [1.07900, 1.07900, 1.08000],
+    ],
+)
+def test_find_nearest_rejects_duplicate_grid_levels(grid_levels):
+    with pytest.raises(ValueError, match="Grid levels must not contain duplicate prices"):
+        find_nearest_grid_level(1.07950, grid_levels)
+
+
+def test_find_nearest_preserves_first_input_order_for_equal_computed_distances():
+    # Exact-tie case with representable float distances: both distances are 0.5.
+    assert find_nearest_grid_level(1.5, [1.0, 2.0]) == 1.0
+    assert find_nearest_grid_level(1.5, [2.0, 1.0]) == 2.0
+
+
+def test_find_nearest_uses_smaller_computed_float_distance_for_decimal_looking_values():
+    # Decimal-looking midpoint where float subtraction is not symmetric.
+    assert find_nearest_grid_level(1.0795, [1.08, 1.079]) == 1.079
+    assert find_nearest_grid_level(1.0795, [1.079, 1.08]) == 1.079
+
 @pytest.mark.parametrize(
     "invalid_price",
     [
@@ -237,6 +291,18 @@ def test_calculate_grid_levels_rejects_non_finite_center_price(
             invalid_price,
             GridSettings(),
         )
+
+
+@pytest.mark.parametrize("invalid_price", [True, False])
+def test_calculate_grid_levels_rejects_bool_center_price(invalid_price):
+    with pytest.raises(ValueError, match="Center price must be a finite number greater than zero"):
+        calculate_grid_levels(invalid_price, GridSettings())
+
+
+@pytest.mark.parametrize("invalid_price", ["1.08", None, object(), [1.08], {"price": 1.08}])
+def test_calculate_grid_levels_rejects_invalid_center_price_types(invalid_price):
+    with pytest.raises(ValueError, match="Center price must be a finite number greater than zero"):
+        calculate_grid_levels(invalid_price, GridSettings())
 
 @pytest.mark.parametrize(
     "invalid_spacing",
@@ -260,6 +326,31 @@ def test_calculate_grid_levels_rejects_invalid_spacing(
 
     with pytest.raises(ValueError):
         calculate_grid_levels(1.08000, settings)
+
+
+@pytest.mark.parametrize("invalid_spacing", [True, False])
+def test_calculate_grid_levels_rejects_bool_spacing(invalid_spacing):
+    settings = GridSettings(grid_spacing_pips=invalid_spacing, number_of_levels=3)
+
+    with pytest.raises(ValueError, match="Grid spacing must be a finite number greater than zero"):
+        calculate_grid_levels(1.08000, settings)
+
+
+@pytest.mark.parametrize("invalid_spacing", ["10", None, object(), [10], {"spacing": 10}])
+def test_calculate_grid_levels_rejects_invalid_spacing_types(invalid_spacing):
+    settings = GridSettings(grid_spacing_pips=invalid_spacing, number_of_levels=3)
+
+    with pytest.raises(ValueError, match="Grid spacing must be a finite number greater than zero"):
+        calculate_grid_levels(1.08000, settings)
+
+
+def test_calculate_grid_levels_accepts_decimal_inputs():
+    levels = calculate_grid_levels(
+        Decimal("1.08000"),
+        GridSettings(grid_spacing_pips=Decimal("10"), number_of_levels=1),
+    )
+
+    assert levels == [1.07900, 1.08000, 1.08100]
 
 
 @pytest.mark.parametrize(

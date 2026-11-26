@@ -11,6 +11,34 @@ def _to_decimal(value) -> Decimal:
     return Decimal(str(value))
 
 
+def _validate_finite_positive_numeric(value, field_name: str) -> None:
+    """Validate a supported finite positive numeric input.
+
+    Accept int/float/Decimal, reject bool and unsupported types, and convert
+    invalid inputs into predictable ValueError exceptions.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ValueError(
+            f"{field_name} must be a finite number greater than zero."
+        )
+
+    if isinstance(value, Decimal):
+        numeric = value
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                f"{field_name} must be a finite number greater than zero."
+            )
+        numeric = Decimal(str(value))
+    else:
+        numeric = Decimal(value)
+
+    if not numeric.is_finite() or numeric <= 0:
+        raise ValueError(
+            f"{field_name} must be a finite number greater than zero."
+        )
+
+
 @dataclass
 class GridSettings:
     """Store the configuration for our grid."""
@@ -25,20 +53,11 @@ def calculate_grid_levels(
 ) -> list[float]:
     """Calculate grid prices above and below a reference price."""
 
-    # The center price must be finite and greater than zero.
-    if not math.isfinite(center_price) or center_price <= 0:
-        raise ValueError(
-            "Center price must be a finite number greater than zero."
-        )
-
-    # Grid spacing must be finite and greater than zero.
-    if (
-        not math.isfinite(settings.grid_spacing_pips)
-        or settings.grid_spacing_pips <= 0
-    ):
-        raise ValueError(
-            "Grid spacing must be a finite number greater than zero."
-        )
+    _validate_finite_positive_numeric(center_price, "Center price")
+    _validate_finite_positive_numeric(
+        settings.grid_spacing_pips,
+        "Grid spacing",
+    )
 
     # The number of levels must be a positive integer.
     # Reject booleans too, because bool is a subclass of int in Python.
@@ -50,6 +69,8 @@ def calculate_grid_levels(
         raise ValueError(
             "Number of levels must be a positive integer."
         )
+
+    instrument = _validate_instrument_spec(instrument)
 
     center_dec = _to_decimal(center_price)
     pip_spacing = _to_decimal(settings.grid_spacing_pips) * instrument.pip_size
@@ -79,11 +100,36 @@ def calculate_grid_levels(
 
     return levels
 
+def _validate_grid_levels(grid_levels: list[float]) -> None:
+    """Validate grid levels for legacy float-based helper functions."""
+    if not grid_levels:
+        raise ValueError("Grid levels cannot be empty.")
+
+    seen_levels = set()
+    for level in grid_levels:
+        if not math.isfinite(level) or level <= 0:
+            raise ValueError(
+                "Grid levels must be finite, positive numbers."
+            )
+        if level in seen_levels:
+            raise ValueError("Grid levels must not contain duplicate prices.")
+        seen_levels.add(level)
+
+
 def find_nearest_grid_level(
     current_price: float,
     grid_levels: list[float],
 ) -> float:
-    """Return the grid level closest to the current price."""
+    """Return the grid level closest to the current price.
+
+    This is a simple lookup helper using absolute float distance. It expects a
+    finite positive `current_price` and a non-empty list of finite positive
+    `grid_levels`. When multiple levels are equally close, the existing
+    `min()` behavior returns the first such level in input order.
+
+    It is not a broker-aware execution or risk function and does not perform
+    instrument tick normalization.
+    """
 
     # Reject NaN and infinity in the current price.
     if not math.isfinite(current_price):
@@ -93,16 +139,7 @@ def find_nearest_grid_level(
     if current_price <= 0:
         raise ValueError("Current price must be greater than zero.")
 
-    # A grid must contain at least one level.
-    if not grid_levels:
-        raise ValueError("Grid levels cannot be empty.")
-
-    # Reject invalid or non-positive grid levels.
-    for level in grid_levels:
-        if not math.isfinite(level) or level <= 0:
-            raise ValueError(
-                "Grid levels must be finite, positive numbers."
-            )
+    _validate_grid_levels(grid_levels)
 
     # Return the level closest to the current price.
     return min(
@@ -115,7 +152,21 @@ def detect_grid_crossing(
     current_price: float,
     grid_levels: list[float],
 ) -> list[float]:
-    """Return grid levels reached or crossed between consecutive prices."""
+    """Return grid levels reached or crossed between consecutive prices.
+
+    This simple price-crossing indicator uses float comparisons between two
+    consecutive prices. It expects finite positive prices and a non-empty list
+    of finite positive `grid_levels`.
+
+    Downward crossings match `current_price <= level < previous_price` and are
+    returned in descending order. Upward crossings match
+    `previous_price < level <= current_price` and are returned in ascending
+    order. Equal previous/current prices produce no crossings.
+
+    It does not analyze OHLC candles, gaps, ambiguous touches, tick
+    normalization, spread-aware fills, execution, TP/SL, position sizing, or
+    risk checks.
+    """
 
     # Reject NaN and infinity before comparing prices.
     if not math.isfinite(previous_price) or not math.isfinite(current_price):
@@ -125,15 +176,7 @@ def detect_grid_crossing(
     if previous_price <= 0 or current_price <= 0:
         raise ValueError("Prices must be greater than zero.")
 
-    if not grid_levels:
-        raise ValueError("Grid levels cannot be empty.")
-
-    # Reject invalid or non-positive grid levels.
-    for level in grid_levels:
-        if not math.isfinite(level) or level <= 0:
-            raise ValueError(
-              "Grid levels must be finite, positive numbers."
-        )
+    _validate_grid_levels(grid_levels)
 
     if current_price < previous_price:
         # Downward movement: include the destination, exclude the start.
@@ -168,7 +211,16 @@ def generate_grid_signals(
     current_price: float,
     grid_levels: list[float],
 ) -> list[dict]:
-    """Generate simulated trading signals for crossed grid levels."""
+    """Generate simple indicator signals for crossed grid levels.
+
+    This helper converts crossings from `detect_grid_crossing()` into signal
+    dictionaries with the existing `action` and `price` keys. Downward
+    crossings map to BUY; upward crossings map to SELL.
+
+    These are indicator signals, not broker instructions or submitted orders.
+    It does not perform spread-aware execution, TP/SL execution, position
+    sizing, occupancy checks, or risk checks.
+    """
 
     crossed_levels = detect_grid_crossing(
         previous_price,
@@ -224,6 +276,13 @@ def generate_grid_signals(
 # - These helpers are pure and stateless; callers supply previous/current candle
 #   data and must handle exits, TP/SL uncertainty, same-candle re-entry guards,
 #   occupancy, and risk checks in higher layers.
+# - Simulation runtime (simulation/simulation_service.py and
+#   simulation/broker_simulation_service.py) uses get_ohlc_touch_candidate()
+#   for conservative candle-touch candidate selection and is_level_touched()
+#   for candle-range touch checks. Additional execution and risk protections
+#   are applied by simulation/order layers, not by these helpers alone.
+#   get_fresh_actionable_levels() is a related OHLC helper but is not
+#   currently used by the simulation runtime.
 
 
 def _validate_instrument_spec(instrument: InstrumentSpec) -> InstrumentSpec:
