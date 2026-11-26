@@ -228,7 +228,7 @@ def run_simulation(
     # Include only orders created during this simulation.
     orders = simulated_orders[starting_order_count:]
 
-    return {
+    result = {
         "candles_processed": len(data),
         "grid_levels": grid_levels,
         "signals": signals_found,
@@ -236,3 +236,7 @@ def run_simulation(
         "exits": exits_found,
         "account": account,
     }
+    from analytics.performance import summarize_performance
+
+    result["performance"] = summarize_performance(result)
+    return result
