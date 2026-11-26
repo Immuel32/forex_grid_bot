@@ -12,6 +12,10 @@ class BrokerSimulationError(Exception):
     This exception is diagnostic only. A failed simulation is not transactional:
     run-local state may have been partially mutated before the exception was raised.
     Callers must not treat a failed simulation as a successful result.
+
+    `partial_result`, when present, contains live diagnostic references to run-local
+    execution state (not immutable snapshots/deep copies). Consumers must treat
+    nested values as read-only diagnostic data and must not mutate them.
     """
 
     def __init__(
@@ -23,6 +27,7 @@ class BrokerSimulationError(Exception):
         orders_recorded: int,
         exits_recorded: int,
         original_error: Exception | None = None,
+        partial_result: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self._stage = str(stage)
@@ -30,6 +35,7 @@ class BrokerSimulationError(Exception):
         self._orders_recorded = int(orders_recorded)
         self._exits_recorded = int(exits_recorded)
         self._original_error = original_error
+        self._partial_result = partial_result
         self._diagnostics = MappingProxyType(
             {
                 "stage": self._stage,
@@ -65,6 +71,17 @@ class BrokerSimulationError(Exception):
         return self._original_error
 
     @property
+    def partial_result(self) -> dict[str, Any] | None:
+        """Live partial execution diagnostics for incomplete simulations.
+
+        This property intentionally returns the original object (no deep copy).
+        Nested values may be live references to run-local state and can reflect
+        partially mutated execution state. Consumers must treat this as read-only
+        diagnostic data and must not mutate it.
+        """
+        return self._partial_result
+
+    @property
     def diagnostics(self) -> Mapping[str, Any]:
         """Read-only snapshot of diagnostic metadata."""
         return self._diagnostics
@@ -79,12 +96,14 @@ class BrokerSimulationError(Exception):
             "exits_recorded",
             "original_error",
             "diagnostics",
+            "partial_result",
             "_stage",
             "_candles_processed",
             "_orders_recorded",
             "_exits_recorded",
             "_original_error",
             "_diagnostics",
+            "_partial_result",
         }:
             raise AttributeError(f"{type(self).__name__}.{name} is read-only")
         super().__setattr__(name, value)

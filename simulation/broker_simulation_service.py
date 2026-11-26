@@ -674,18 +674,36 @@ def run_broker_simulation(
     run_broker_orders: list[dict] = []
     signals_found: list[dict] = []
     exits_found: list[dict] = []
+    account = None
+    grid_levels = None
 
     def _successful_orders_count() -> int:
         return sum(1 for o in run_broker_orders if _is_successful_broker_order(o))
 
     def _wrap_unexpected(exc: Exception) -> BrokerSimulationError:
+        successful_orders_recorded = _successful_orders_count()
+        rejected_orders_recorded = sum(
+            1 for o in run_broker_orders if isinstance(o, dict) and o.get("status") == "REJECTED"
+        )
+        partial_result = {
+            "stage": stage,
+            "candles_processed": candles_processed,
+            "signals": signals_found,
+            "broker_orders": run_broker_orders,
+            "exits": exits_found,
+            "account": account,
+            "grid_levels": grid_levels,
+            "successful_orders_recorded": successful_orders_recorded,
+            "rejected_orders_recorded": rejected_orders_recorded,
+        }
         return BrokerSimulationError(
             f"Broker simulation failed during {stage}: {exc}",
             stage=stage,
             candles_processed=candles_processed,
-            orders_recorded=_successful_orders_count(),
+            orders_recorded=successful_orders_recorded,
             exits_recorded=len(exits_found),
             original_error=exc,
+            partial_result=partial_result,
         )
 
     try:

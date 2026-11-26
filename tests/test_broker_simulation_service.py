@@ -2305,3 +2305,333 @@ def test_result_integrity_accepts_legitimate_open_and_closed_positions(tmp_path)
     pre_analytics = {k: v for k, v in result.items() if k != "performance"}
     _validate_broker_simulation_result(pre_analytics)
     assert result["performance"]
+
+
+# ---------------------------------------------------------------------------
+# Stage 9 Phase 4.2: partial_result diagnostics
+# ---------------------------------------------------------------------------
+
+
+def test_partial_result_position_exit_failure_includes_diagnostics(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0799, 1.0795],
+            "high": [1.0801, 1.0799, 1.0805],
+            "low": [1.0799, 1.0789, 1.0792],
+            "close": [1.0800, 1.0795, 1.0802],
+            "volume": [100, 120, 110],
+        },
+    )
+
+    injected = RuntimeError("exit boom")
+
+    def boom(*args, **kwargs):
+        raise injected
+
+    monkeypatch.setattr(bss, "manage_broker_position_exit", boom)
+    with pytest.raises(BrokerSimulationError) as excinfo:
+        run_broker_simulation(**base_kwargs(path))
+
+    err = excinfo.value
+    assert err.stage == "position_exit"
+    pr = err.partial_result
+    assert isinstance(pr, dict)
+    assert pr["stage"] == "position_exit"
+    assert pr["candles_processed"] == 1
+    assert pr["successful_orders_recorded"] == 1
+    assert pr["rejected_orders_recorded"] == 0
+    assert len(pr["broker_orders"]) == 1
+    assert pr["exits"] == []
+    assert len(pr["signals"]) >= 1
+    assert pr["account"] is not None
+    assert pr["grid_levels"] is not None
+    assert err.original_error is injected
+    assert err.__cause__ is injected
+
+
+def test_partial_result_order_placement_failure_includes_diagnostics(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.0800, 1.0799], "high": [1.0801, 1.0799], "low": [1.0799, 1.0789], "close": [1.0800, 1.0795], "volume": [100, 120],
+        },
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("order boom")
+
+    monkeypatch.setattr(bss, "place_simulated_broker_order", boom)
+    with pytest.raises(BrokerSimulationError) as excinfo:
+        run_broker_simulation(**base_kwargs(path))
+
+    err = excinfo.value
+    assert err.stage == "order_placement"
+    pr = err.partial_result
+    assert isinstance(pr, dict)
+    assert pr["stage"] == "order_placement"
+    assert pr["candles_processed"] == 0
+    assert pr["successful_orders_recorded"] == 0
+    assert pr["rejected_orders_recorded"] == 0
+    assert pr["broker_orders"] == []
+    assert pr["exits"] == []
+    assert len(pr["signals"]) == 1
+    assert pr["account"] is not None
+
+
+def test_partial_result_preserves_earlier_exit_after_later_failure(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": [
+                "2026-10-12T10:00:00Z",
+                "2026-10-12T10:05:00Z",  # BUY 1.0790
+                "2026-10-12T10:10:00Z",  # TP exit on 1.0790
+                "2026-10-12T10:15:00Z",
+                "2026-10-12T10:20:00Z",  # fresh BUY 1.0780; injected order failure here
+            ],
+            "open":  [1.0800, 1.0799, 1.0795, 1.0785, 1.0783],
+            "high":  [1.0801, 1.0799, 1.0805, 1.0786, 1.0784],
+            "low":   [1.0799, 1.0789, 1.0792, 1.0782, 1.0779],
+            "close": [1.0800, 1.0795, 1.0802, 1.0784, 1.0782],
+            "volume": [100, 120, 110, 110, 110],
+        },
+    )
+
+    real_place = bss.place_simulated_broker_order
+    calls = {"n": 0}
+
+    def place_then_boom(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real_place(**kwargs)
+        raise RuntimeError("later order boom")
+
+    monkeypatch.setattr(bss, "place_simulated_broker_order", place_then_boom)
+    with pytest.raises(BrokerSimulationError) as excinfo:
+        run_broker_simulation(**base_kwargs(path))
+
+    err = excinfo.value
+    pr = err.partial_result
+    assert err.stage == "order_placement"
+    assert pr["successful_orders_recorded"] == 1
+    assert len(pr["exits"]) == 1
+    assert pr["exits"][0]["reason"] == "TAKE_PROFIT"
+    assert pr["candles_processed"] == 3
+
+
+def test_partial_result_signal_generation_failure_includes_stage(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.0800, 1.0799], "high": [1.0801, 1.0799], "low": [1.0799, 1.0789], "close": [1.0800, 1.0795], "volume": [100, 120],
+        },
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("signal boom")
+
+    monkeypatch.setattr(bss, "get_ohlc_touch_candidate", boom)
+    with pytest.raises(BrokerSimulationError) as excinfo:
+        run_broker_simulation(**base_kwargs(path))
+
+    err = excinfo.value
+    assert err.stage == "signal_generation"
+    pr = err.partial_result
+    assert pr["stage"] == "signal_generation"
+    assert pr["candles_processed"] == 0
+    assert pr["successful_orders_recorded"] == 0
+    assert pr["rejected_orders_recorded"] == 0
+    assert pr["broker_orders"] == []
+    assert pr["exits"] == []
+
+
+def test_partial_result_daily_risk_failure_includes_stage(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.0800, 1.0799], "high": [1.0801, 1.0799], "low": [1.0799, 1.0789], "close": [1.0800, 1.0795], "volume": [100, 120],
+        },
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("daily risk boom")
+
+    monkeypatch.setattr(bss, "_resolve_broker_entry_daily_risk_budget", boom)
+    with pytest.raises(BrokerSimulationError) as excinfo:
+        run_broker_simulation(**base_kwargs(path))
+
+    err = excinfo.value
+    assert err.stage == "daily_risk"
+    pr = err.partial_result
+    assert pr["stage"] == "daily_risk"
+    assert pr["candles_processed"] == 0
+    assert pr["successful_orders_recorded"] == 0
+    assert pr["rejected_orders_recorded"] == 0
+    assert len(pr["signals"]) == 1
+
+
+def test_partial_result_early_unexpected_failure_before_account_creation(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.0800, 1.0799], "high": [1.0801, 1.0799], "low": [1.0799, 1.0789], "close": [1.0800, 1.0795], "volume": [100, 120],
+        },
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("account boom")
+
+    monkeypatch.setattr(bss, "create_account", boom)
+    with pytest.raises(BrokerSimulationError) as excinfo:
+        run_broker_simulation(**base_kwargs(path))
+
+    err = excinfo.value
+    assert err.stage == "account_creation"
+    pr = err.partial_result
+    assert isinstance(pr, dict)
+    assert pr["account"] is None
+    assert pr["grid_levels"] is None
+    assert pr["broker_orders"] == []
+    assert pr["exits"] == []
+    assert pr["signals"] == []
+    assert pr["successful_orders_recorded"] == 0
+    assert pr["rejected_orders_recorded"] == 0
+
+
+def test_partial_result_order_counts_include_rejected_records(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z", "2026-10-12T10:15:00Z"],
+            "open": [1.0800, 1.0799, 1.0799, 1.0799],
+            "high": [1.0801, 1.0799, 1.0799, 1.0799],
+            "low": [1.0799, 1.0789, 1.0789, 1.0789],
+            "close": [1.0800, 1.0795, 1.0795, 1.0795],
+            "volume": [100, 120, 110, 110],
+        },
+    )
+    real_place = bss.place_simulated_broker_order
+    calls = {"n": 0}
+
+    def reject_then_boom(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            order = real_place(**kwargs)
+            order["status"] = "REJECTED"
+            order["rejection_reason"] = "injected_test_rejection"
+            order["position_id"] = None
+            kwargs["account"].open_positions.clear()
+            return order
+        raise RuntimeError("boom after rejection")
+
+    monkeypatch.setattr(bss, "place_simulated_broker_order", reject_then_boom)
+    monkeypatch.setattr(bss, "is_level_touched", lambda *a, **k: False)
+    monkeypatch.setattr(bss, "get_ohlc_touch_candidate", lambda *a, **k: {
+        "action": "BUY", "price": 1.0790, "level": 1.0790, "touch_mode": "range"
+    })
+    with pytest.raises(BrokerSimulationError) as excinfo:
+        run_broker_simulation(**base_kwargs(path))
+
+    pr = excinfo.value.partial_result
+    assert pr["successful_orders_recorded"] == 0
+    assert pr["rejected_orders_recorded"] == 1
+    assert len(pr["broker_orders"]) == 1
+
+
+def test_partial_result_diagnostic_access_does_not_mutate_state(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z"],
+            "open": [1.0800, 1.0799, 1.0795],
+            "high": [1.0801, 1.0799, 1.0805],
+            "low": [1.0799, 1.0789, 1.0792],
+            "close": [1.0800, 1.0795, 1.0802],
+            "volume": [100, 120, 110],
+        },
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("exit boom")
+
+    monkeypatch.setattr(bss, "manage_broker_position_exit", boom)
+    with pytest.raises(BrokerSimulationError) as excinfo:
+        run_broker_simulation(**base_kwargs(path))
+
+    err = excinfo.value
+    pr = err.partial_result
+    account = pr["account"]
+    before = _snapshot_account_state(account)
+    orders_id = id(pr["broker_orders"])
+    exits_id = id(pr["exits"])
+    signals_id = id(pr["signals"])
+    # Read-only access
+    _ = (err.stage, err.orders_recorded, err.exits_recorded, pr["successful_orders_recorded"])
+    after = _snapshot_account_state(account)
+    assert after == before
+    assert id(pr["broker_orders"]) == orders_id
+    assert id(pr["exits"]) == exits_id
+    assert id(pr["signals"]) == signals_id
+
+
+def test_partial_result_none_for_analytics_and_integrity_failures(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.0800, 1.0799], "high": [1.0801, 1.0799], "low": [1.0799, 1.0789], "close": [1.0800, 1.0795], "volume": [100, 120],
+        },
+    )
+
+    def boom_perf(_result):
+        raise RuntimeError("analytics boom")
+
+    monkeypatch.setattr("analytics.performance.summarize_performance", boom_perf)
+    with pytest.raises(BrokerSimulationAnalyticsError) as excinfo:
+        run_broker_simulation(**base_kwargs(path))
+    assert excinfo.value.completed_result is not None
+    assert excinfo.value.partial_result is None
+
+    monkeypatch.setattr("analytics.performance.summarize_performance", lambda r: {"ok": True})
+    real_validate = bss._validate_broker_simulation_result
+
+    def fail_validate(result):
+        real_validate(result)
+        raise bss.BrokerSimulationResultIntegrityError(
+            "injected integrity failure",
+            stage="result_validation",
+            candles_processed=result["candles_processed"],
+            orders_recorded=sum(1 for o in result["broker_orders"] if o.get("status") == "SIMULATED"),
+            exits_recorded=len(result["exits"]),
+            completed_result=result,
+        )
+
+    monkeypatch.setattr(bss, "_validate_broker_simulation_result", fail_validate)
+    with pytest.raises(BrokerSimulationResultIntegrityError) as excinfo2:
+        run_broker_simulation(**base_kwargs(path))
+    assert excinfo2.value.completed_result is not None
+    assert excinfo2.value.partial_result is None
