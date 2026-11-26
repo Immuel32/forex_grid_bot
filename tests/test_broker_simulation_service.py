@@ -9,6 +9,7 @@ from config.quantity import QuantityMode
 from execution.order_manager import simulated_broker_orders, simulated_orders
 from risk.monetary import MonetaryContext
 from simulation.broker_simulation_service import run_broker_simulation
+from simulation.errors import BrokerSimulationAnalyticsError, BrokerSimulationError
 from config.commission import CommissionBasis, CommissionModel
 from portfolio.account_manager import create_account
 
@@ -454,8 +455,16 @@ def test_broker_simulation_raises_when_open_position_missing_stop_loss(tmp_path,
         return order
 
     monkeypatch.setattr(bss, "place_simulated_broker_order", place_and_corrupt_sl)
-    with pytest.raises(ValueError, match="no stop-loss"):
+    with pytest.raises(BrokerSimulationError) as excinfo:
         run_broker_simulation(**base_kwargs(path))
+    err = excinfo.value
+    assert err.stage == "position_exit"
+    assert err.candles_processed == 1
+    assert err.orders_recorded == 1
+    assert err.exits_recorded == 0
+    assert isinstance(err.original_error, ValueError)
+    assert "no stop-loss" in str(err.original_error)
+    assert err.__cause__ is err.original_error
 
 
 def test_broker_simulation_remaining_daily_budget_exact_boundary_and_over_budget(tmp_path, monkeypatch):
@@ -641,8 +650,16 @@ def test_broker_simulation_propagates_exit_processing_exception(tmp_path, monkey
         raise RuntimeError("exit boom")
 
     monkeypatch.setattr(bss, "manage_broker_position_exit", boom)
-    with pytest.raises(RuntimeError, match="exit boom"):
+    with pytest.raises(BrokerSimulationError) as excinfo:
         run_broker_simulation(**base_kwargs(path))
+    err = excinfo.value
+    assert err.stage == "position_exit"
+    assert err.candles_processed == 1
+    assert err.orders_recorded == 1
+    assert err.exits_recorded == 0
+    assert isinstance(err.original_error, RuntimeError)
+    assert str(err.original_error) == "exit boom"
+    assert err.__cause__ is err.original_error
 
     # manage_broker_position_exit is responsible for its own rollback/atomicity
     # and was replaced here with an injected failure before calling through.
@@ -668,8 +685,16 @@ def test_broker_simulation_propagates_order_placement_exception(tmp_path, monkey
         raise RuntimeError("order boom")
 
     monkeypatch.setattr(bss, "place_simulated_broker_order", boom)
-    with pytest.raises(RuntimeError, match="order boom"):
+    with pytest.raises(BrokerSimulationError) as excinfo:
         run_broker_simulation(**base_kwargs(path))
+    err = excinfo.value
+    assert err.stage == "order_placement"
+    assert err.candles_processed == 0
+    assert err.orders_recorded == 0
+    assert err.exits_recorded == 0
+    assert isinstance(err.original_error, RuntimeError)
+    assert str(err.original_error) == "order boom"
+    assert err.__cause__ is err.original_error
 
     # No broker order record was appended by the injected failure; simulation
     # propagates and does not claim partial success.
@@ -708,8 +733,16 @@ def test_broker_simulation_preserves_earlier_successful_exit_on_later_failure(tm
 
     monkeypatch.setattr(bss, "place_simulated_broker_order", place_then_boom)
 
-    with pytest.raises(RuntimeError, match="later order boom"):
+    with pytest.raises(BrokerSimulationError) as excinfo:
         run_broker_simulation(**base_kwargs(path))
+    err = excinfo.value
+    assert err.stage == "order_placement"
+    assert err.candles_processed == 3
+    assert err.orders_recorded == 1
+    assert err.exits_recorded == 1
+    assert isinstance(err.original_error, RuntimeError)
+    assert str(err.original_error) == "later order boom"
+    assert err.__cause__ is err.original_error
 
     # Documented behavior: whole simulation is not atomic. Earlier successful
     # broker exit committed through broker close path remains committed. The
@@ -818,8 +851,9 @@ def test_broker_simulation_failed_run_does_not_contaminate_next_success(tmp_path
 
     monkeypatch.setattr(bss, "place_simulated_broker_order", place_then_boom)
     simulated_broker_orders.clear()
-    with pytest.raises(RuntimeError, match="later order boom"):
+    with pytest.raises(BrokerSimulationError) as excinfo:
         run_broker_simulation(**base_kwargs(path))
+    assert excinfo.value.stage == "order_placement"
     assert simulated_broker_orders == []
 
     monkeypatch.setattr(bss, "place_simulated_broker_order", real_place)
@@ -828,6 +862,85 @@ def test_broker_simulation_failed_run_does_not_contaminate_next_success(tmp_path
     assert all(isinstance(o, dict) for o in success["broker_orders"])
     # Failed run did not contaminate next successful result; simulation uses
     # run-local capture and does not append run orders to global collection.
+    assert simulated_broker_orders == []
+
+
+def test_broker_simulation_rejected_orders_not_counted_as_successful(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z", "2026-10-12T10:10:00Z", "2026-10-12T10:15:00Z"],
+            "open": [1.0800, 1.0799, 1.0799, 1.0799],
+            "high": [1.0801, 1.0799, 1.0799, 1.0799],
+            "low": [1.0799, 1.0789, 1.0789, 1.0789],
+            "close": [1.0800, 1.0795, 1.0795, 1.0795],
+            "volume": [100, 120, 110, 110],
+        },
+    )
+    real_place = bss.place_simulated_broker_order
+    place_calls = {"n": 0}
+
+    def reject_then_boom(**kwargs):
+        place_calls["n"] += 1
+        if place_calls["n"] == 1:
+            order = real_place(**kwargs)
+            order["status"] = "REJECTED"
+            order["rejection_reason"] = "injected_test_rejection"
+            order["position_id"] = None
+            # Keep account consistent for injected rejection: no position should remain open.
+            kwargs["account"].open_positions.clear()
+            return order
+        raise RuntimeError("boom after rejection")
+
+    monkeypatch.setattr(bss, "place_simulated_broker_order", reject_then_boom)
+    monkeypatch.setattr(bss, "is_level_touched", lambda *a, **k: False)
+    monkeypatch.setattr(bss, "get_ohlc_touch_candidate", lambda *a, **k: {
+        "action": "BUY", "price": 1.0790, "level": 1.0790, "touch_mode": "range"
+    })
+    with pytest.raises(BrokerSimulationError) as excinfo:
+        run_broker_simulation(**base_kwargs(path))
+    err = excinfo.value
+    assert err.stage == "order_placement"
+    assert err.orders_recorded == 0  # rejected orders are not successful
+    assert err.exits_recorded == 0
+    assert err.candles_processed == 1  # first candle completed after rejected placement
+    assert isinstance(err.original_error, RuntimeError)
+    assert str(err.original_error) == "boom after rejection"
+    assert err.__cause__ is err.original_error
+    assert place_calls["n"] == 2
+
+
+def test_broker_simulation_analytics_failure_raises_analytics_error(tmp_path, monkeypatch):
+    import simulation.broker_simulation_service as bss
+
+    path = write_market_file(
+        tmp_path,
+        {
+            "time": ["2026-10-12T10:00:00Z", "2026-10-12T10:05:00Z"],
+            "open": [1.0800, 1.0799], "high": [1.0801, 1.0799], "low": [1.0799, 1.0789], "close": [1.0800, 1.0795], "volume": [100, 120],
+        },
+    )
+
+    def boom_perf(_result):
+        raise RuntimeError("analytics boom")
+
+    monkeypatch.setattr("analytics.performance.summarize_performance", boom_perf)
+    with pytest.raises(BrokerSimulationAnalyticsError) as excinfo:
+        run_broker_simulation(**base_kwargs(path))
+    err = excinfo.value
+    assert err.stage == "analytics"
+    assert err.candles_processed == 2
+    assert err.orders_recorded == 1
+    assert err.exits_recorded == 0
+    assert isinstance(err.original_error, RuntimeError)
+    assert str(err.original_error) == "analytics boom"
+    assert err.__cause__ is err.original_error
+    assert isinstance(err.completed_result, dict)
+    assert err.completed_result["candles_processed"] == 2
+    assert len(err.completed_result["broker_orders"]) == 1
+    assert "performance" not in err.completed_result
     assert simulated_broker_orders == []
 
 
@@ -1690,8 +1803,13 @@ def test_d443_unexpected_programming_error_propagates(tmp_path, monkeypatch):
         raise RuntimeError("unexpected programming bug")
 
     monkeypatch.setattr(bss, "_resolve_broker_entry_daily_risk_budget", boom)
-    with pytest.raises(RuntimeError, match="unexpected programming bug"):
+    with pytest.raises(BrokerSimulationError) as excinfo:
         run_broker_simulation(**base_kwargs(path))
+    err = excinfo.value
+    assert err.stage == "daily_risk"
+    assert isinstance(err.original_error, RuntimeError)
+    assert str(err.original_error) == "unexpected programming bug"
+    assert err.__cause__ is err.original_error
 
 
 def test_d443_natural_daily_drawdown_exhausts_entry_budget(tmp_path):

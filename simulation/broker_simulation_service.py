@@ -12,6 +12,7 @@ from config.settings import INITIAL_BALANCE, MAX_DAILY_LOSS_PERCENT
 from config.spread import SpreadModel
 from execution.order_manager import place_simulated_broker_order, simulated_broker_orders
 from market.data_service import load_market_data
+from simulation.errors import BrokerSimulationAnalyticsError, BrokerSimulationError
 from portfolio.account_manager import (
     _validate_account_balance_decimal,
     _validate_account_currency,
@@ -273,6 +274,10 @@ def _validate_broker_simulation_inputs(
     return monetary_context, daily_loss_dec, validated_commission_model, normalized_account_currency
 
 
+def _is_successful_broker_order(order: object) -> bool:
+    return isinstance(order, dict) and order.get("status") == "SIMULATED"
+
+
 def run_broker_simulation(
     file_path: str,
     broker_spec: BrokerSymbolSpec | None = None,
@@ -314,248 +319,319 @@ def run_broker_simulation(
       RSE=calculate_broker_remaining_stop_exposure_money(...),
       remaining_daily_risk_budget=DL-DD-RSE. Negative budgets block new entries;
       invalid expected runtime/data inputs fail closed for entries only.
+
+    Failure containment: unexpected execution exceptions are wrapped in
+    BrokerSimulationError with stage/diagnostics and exception chaining. Analytics
+    failures raise BrokerSimulationAnalyticsError carrying the completed
+    pre-analytics result. Failed runs are not transactional; run-local state may be
+    partially mutated before the exception, but run-local order sink isolation
+    prevents contamination of global broker order records.
     """
-    try:
-        resolved_handoff = resolve_broker_spec_handoff(
-            broker_spec=broker_spec,
-            broker_spec_handoff=broker_spec_handoff,
+    stage = "input_validation"
+    candles_processed = 0
+    run_broker_orders: list[dict] = []
+    signals_found: list[dict] = []
+    exits_found: list[dict] = []
+
+    def _successful_orders_count() -> int:
+        return sum(1 for o in run_broker_orders if _is_successful_broker_order(o))
+
+    def _wrap_unexpected(exc: Exception) -> BrokerSimulationError:
+        return BrokerSimulationError(
+            f"Broker simulation failed during {stage}: {exc}",
+            stage=stage,
+            candles_processed=candles_processed,
+            orders_recorded=_successful_orders_count(),
+            exits_recorded=len(exits_found),
+            original_error=exc,
         )
-    except Exception as exc:
-        raise ValueError("Conflicting or invalid broker spec handoff inputs.") from exc
-    if resolved_handoff is not None:
-        broker_spec = resolved_handoff.spec
 
-    (
-        monetary_context,
-        daily_loss_dec,
-        commission_model,
-        normalized_account_currency,
-    ) = _validate_broker_simulation_inputs(
-        volume_lots=volume_lots,
-        daily_loss=daily_loss,
-        initial_balance=initial_balance,
-        broker_spec=broker_spec,
-        monetary_context=monetary_context,
-        commission_model=commission_model,
-        account_currency=account_currency,
-    )
-
-    if not isinstance(instrument, InstrumentSpec):
-        raise ValueError("instrument must be an InstrumentSpec.")
-
-    if grid_settings is None:
-        grid_settings = GridSettings(grid_spacing_pips=10, number_of_levels=3)
-    if not isinstance(grid_settings, GridSettings):
-        raise ValueError("grid_settings must be a GridSettings.")
-
-    spread_dec = None
-    if spread is not None:
-        if isinstance(spread, SpreadModel):
-            spread_dec = spread.spread
-        else:
-            spread_dec = Decimal(str(spread))
-        if not spread_dec.is_finite() or spread_dec < 0:
-            raise ValueError("spread must be a finite non-negative number.")
-
-    data = load_market_data(file_path)
-    if len(data) < 2:
-        raise ValueError("At least two candles are required.")
-
-    account = create_account(
-        initial_balance,
-        account_currency=normalized_account_currency,
-    )
-
-    first_price = float(data.iloc[0]["close"])
-    grid_levels = calculate_grid_levels(
-        center_price=first_price,
-        settings=grid_settings,
-        instrument=instrument,
-    )
-
-    run_broker_orders = []
-    signals_found = []
-    exits_found = []
-    # Legacy gross-realized daily-loss tracking is intentionally not used as the
-    # broker simulation entry gate in Stage 3.4.3d.4.2. The new gate uses
-    # liquidation-equity drawdown + remaining stop exposure budgets.
-    first_row = data.iloc[0]
-    first_day_key = _validate_utc_candle_day_key(first_row["time"])
-    first_boundary_bid_open = _validate_boundary_bid_open(first_row["open"])
-    daily_snapshot = _DailyLiquidationSnapshotState(
-        day_key=first_day_key,
-        day_start_equity=_calculate_daily_snapshot_liquidation_equity(
-            account, first_boundary_bid_open, monetary_context
-        ),
-    )
-
-    for index in range(1, len(data)):
-        previous_row = data.iloc[index - 1]
-        candle = data.iloc[index]
-
-        candle_day_key = _validate_utc_candle_day_key(candle["time"])
-        if candle_day_key != daily_snapshot.day_key:
-            boundary_bid_open = _validate_boundary_bid_open(candle["open"])
-            daily_snapshot = _DailyLiquidationSnapshotState(
-                day_key=candle_day_key,
-                day_start_equity=_calculate_daily_snapshot_liquidation_equity(
-                    account, boundary_bid_open, monetary_context
-                ),
+    try:
+        try:
+            resolved_handoff = resolve_broker_spec_handoff(
+                broker_spec=broker_spec,
+                broker_spec_handoff=broker_spec_handoff,
             )
+        except Exception as exc:
+            # Preserve established validation contract for handoff/spec conflicts.
+            raise ValueError("Conflicting or invalid broker spec handoff inputs.") from exc
+        if resolved_handoff is not None:
+            broker_spec = resolved_handoff.spec
 
-        previous_candle = {
-            "open": float(previous_row["open"]),
-            "high": float(previous_row["high"]),
-            "low": float(previous_row["low"]),
-            "close": float(previous_row["close"]),
-        }
-        current_candle = {
-            "open": float(candle["open"]),
-            "high": float(candle["high"]),
-            "low": float(candle["low"]),
-            "close": float(candle["close"]),
-        }
-        candle_time = candle["time"].isoformat()
-        candle_high = current_candle["high"]
-        candle_low = current_candle["low"]
+        (
+            monetary_context,
+            daily_loss_dec,
+            commission_model,
+            normalized_account_currency,
+        ) = _validate_broker_simulation_inputs(
+            volume_lots=volume_lots,
+            daily_loss=daily_loss,
+            initial_balance=initial_balance,
+            broker_spec=broker_spec,
+            monetary_context=monetary_context,
+            commission_model=commission_model,
+            account_currency=account_currency,
+        )
 
-        # 1. Process exits before entries.
-        closed_levels_this_candle = set()
-        for position in list(account.open_positions):
-            if getattr(position, "quantity_mode", None) is not QuantityMode.BROKER_LOTS_MT5:
-                raise ValueError("Broker simulation requires BROKER_LOTS_MT5 positions only.")
+        if not isinstance(instrument, InstrumentSpec):
+            raise ValueError("instrument must be an InstrumentSpec.")
 
-            if position.stop_loss_price is None:
-                raise ValueError(f"Position {position.position_id} has no stop-loss.")
+        if grid_settings is None:
+            grid_settings = GridSettings(grid_spacing_pips=10, number_of_levels=3)
+        if not isinstance(grid_settings, GridSettings):
+            raise ValueError("grid_settings must be a GridSettings.")
 
-            # Spread-aware broker positions: grid TP/SL are BID-reference levels.
-            # Use exact reference_entry_bid metadata to avoid rounded float entry fills.
-            exit_ref_bid = getattr(position, "reference_entry_bid", None)
-            if exit_ref_bid is None or getattr(position, "spread_at_entry", None) is None:
-                exit_ref_bid = position.entry_price
-            exit_prices = calculate_exit_prices(
-                action=position.action,
-                entry_price=exit_ref_bid,
+        spread_dec = None
+        if spread is not None:
+            if isinstance(spread, SpreadModel):
+                spread_dec = spread.spread
+            else:
+                spread_dec = Decimal(str(spread))
+            if not spread_dec.is_finite() or spread_dec < 0:
+                raise ValueError("spread must be a finite non-negative number.")
+
+        stage = "market_data"
+        data = load_market_data(file_path)
+        if len(data) < 2:
+            raise ValueError("At least two candles are required.")
+
+        stage = "account_creation"
+        account = create_account(
+            initial_balance,
+            account_currency=normalized_account_currency,
+        )
+
+        stage = "grid_construction"
+        first_price = float(data.iloc[0]["close"])
+        grid_levels = calculate_grid_levels(
+            center_price=first_price,
+            settings=grid_settings,
+            instrument=instrument,
+        )
+
+        # Legacy gross-realized daily-loss tracking is intentionally not used as the
+        # broker simulation entry gate in Stage 3.4.3d.4.2. The new gate uses
+        # liquidation-equity drawdown + remaining stop exposure budgets.
+        stage = "daily_snapshot"
+        first_row = data.iloc[0]
+        first_day_key = _validate_utc_candle_day_key(first_row["time"])
+        first_boundary_bid_open = _validate_boundary_bid_open(first_row["open"])
+        daily_snapshot = _DailyLiquidationSnapshotState(
+            day_key=first_day_key,
+            day_start_equity=_calculate_daily_snapshot_liquidation_equity(
+                account, first_boundary_bid_open, monetary_context
+            ),
+        )
+
+        stage = "candle_processing"
+        for index in range(1, len(data)):
+            previous_row = data.iloc[index - 1]
+            candle = data.iloc[index]
+
+            candle_day_key = _validate_utc_candle_day_key(candle["time"])
+            if candle_day_key != daily_snapshot.day_key:
+                boundary_bid_open = _validate_boundary_bid_open(candle["open"])
+                daily_snapshot = _DailyLiquidationSnapshotState(
+                    day_key=candle_day_key,
+                    day_start_equity=_calculate_daily_snapshot_liquidation_equity(
+                        account, boundary_bid_open, monetary_context
+                    ),
+                )
+
+            previous_candle = {
+                "open": float(previous_row["open"]),
+                "high": float(previous_row["high"]),
+                "low": float(previous_row["low"]),
+                "close": float(previous_row["close"]),
+            }
+            current_candle = {
+                "open": float(candle["open"]),
+                "high": float(candle["high"]),
+                "low": float(candle["low"]),
+                "close": float(candle["close"]),
+            }
+            candle_time = candle["time"].isoformat()
+            candle_high = current_candle["high"]
+            candle_low = current_candle["low"]
+
+            # 1. Process exits before entries.
+            stage = "position_exit"
+            closed_levels_this_candle = set()
+            for position in list(account.open_positions):
+                if getattr(position, "quantity_mode", None) is not QuantityMode.BROKER_LOTS_MT5:
+                    raise ValueError("Broker simulation requires BROKER_LOTS_MT5 positions only.")
+
+                if position.stop_loss_price is None:
+                    raise ValueError(f"Position {position.position_id} has no stop-loss.")
+
+                # Spread-aware broker positions: grid TP/SL are BID-reference levels.
+                # Use exact reference_entry_bid metadata to avoid rounded float entry fills.
+                exit_ref_bid = getattr(position, "reference_entry_bid", None)
+                if exit_ref_bid is None or getattr(position, "spread_at_entry", None) is None:
+                    exit_ref_bid = position.entry_price
+                exit_prices = calculate_exit_prices(
+                    action=position.action,
+                    entry_price=exit_ref_bid,
+                    grid_spacing_pips=grid_settings.grid_spacing_pips,
+                    instrument=instrument,
+                )
+
+                exit_result = manage_broker_position_exit(
+                    account=account,
+                    position_id=position.position_id,
+                    take_profit=exit_prices["take_profit"],
+                    candle_high=candle_high,
+                    candle_low=candle_low,
+                    ctx=monetary_context,
+                    candle_open=current_candle["open"],
+                )
+
+                if exit_result is not None:
+                    closed_ref_bid = getattr(position, "reference_entry_bid", None)
+                    if closed_ref_bid is None or getattr(position, "spread_at_entry", None) is None:
+                        closed_ref_bid = position.entry_price
+                    closed_levels_this_candle.add(
+                        _normalize_to_tick_decimal(closed_ref_bid, instrument)
+                    )
+                    exits_found.append({**exit_result, "time": candle_time})
+
+            # 2. Entry candidate generation using conservative OHLC model.
+            stage = "signal_generation"
+            candidate = get_ohlc_touch_candidate(
+                previous_candle=previous_candle,
+                current_candle=current_candle,
+                grid_levels=grid_levels,
+                instrument=instrument,
+            )
+            if candidate is None:
+                candles_processed = index
+                stage = "candle_processing"
+                continue
+
+            candidate_price = candidate["price"]
+            candidate_action = candidate["action"]
+            candidate_level_n = _normalize_to_tick_decimal(candidate_price, instrument)
+
+            # 3. Entry protections.
+            # Spread-aware broker simulation: candidate price is BID grid reference.
+            # No-spread path remains unchanged.
+            entry_tp_ref = candidate_price
+            exit_levels = calculate_exit_prices(
+                action=candidate_action,
+                entry_price=entry_tp_ref,
                 grid_spacing_pips=grid_settings.grid_spacing_pips,
                 instrument=instrument,
             )
+            if is_level_touched(
+                candle_low, candle_high, exit_levels["take_profit"], instrument=instrument
+            ) or is_level_touched(
+                candle_low, candle_high, exit_levels["stop_loss"], instrument=instrument
+            ):
+                candles_processed = index
+                stage = "candle_processing"
+                continue
 
-            exit_result = manage_broker_position_exit(
-                account=account,
-                position_id=position.position_id,
-                take_profit=exit_prices["take_profit"],
-                candle_high=candle_high,
-                candle_low=candle_low,
-                ctx=monetary_context,
-                candle_open=current_candle["open"],
+            if candidate_level_n in closed_levels_this_candle:
+                candles_processed = index
+                stage = "candle_processing"
+                continue
+
+            # 4. Signal candidate before daily budget gate. Budget gate may block
+            # submission (fail-closed) but must not prevent exit processing.
+            signals_found.append(
+                {"action": candidate_action, "price": candidate_price, "time": candle_time}
             )
 
-            if exit_result is not None:
-                closed_ref_bid = getattr(position, "reference_entry_bid", None)
-                if closed_ref_bid is None or getattr(position, "spread_at_entry", None) is None:
-                    closed_ref_bid = position.entry_price
-                closed_levels_this_candle.add(
-                    _normalize_to_tick_decimal(closed_ref_bid, instrument)
-                )
-                exits_found.append({**exit_result, "time": candle_time})
+            # 5. Stage 3.4.3d.4.2: daily liquidation-equity + remaining stop-exposure gate.
+            # Uses current candle BID open (post-rollover, post-exit, pre-entry).
+            # Do not use close; do not reuse old gross-realized daily-loss gate.
+            stage = "daily_risk"
+            boundary_bid_open_for_budget = _validate_boundary_bid_open(candle["open"])
+            remaining_daily_risk_budget = _resolve_broker_entry_daily_risk_budget(
+                account=account,
+                boundary_bid_open=boundary_bid_open_for_budget,
+                monetary_context=monetary_context,
+                daily_snapshot=daily_snapshot,
+            )
+            if remaining_daily_risk_budget is None:
+                candles_processed = index
+                stage = "candle_processing"
+                continue
+            if remaining_daily_risk_budget < 0:
+                # Negative budget blocks new entries safely. Do not pass negative to
+                # order manager (its validator rejects negatives as invalid input).
+                candles_processed = index
+                stage = "candle_processing"
+                continue
 
-        # 2. Entry candidate generation using conservative OHLC model.
-        candidate = get_ohlc_touch_candidate(
-            previous_candle=previous_candle,
-            current_candle=current_candle,
-            grid_levels=grid_levels,
-            instrument=instrument,
-        )
-        if candidate is None:
-            continue
+            # 6. Submit broker order.
+            stage = "order_placement"
+            order_kwargs = dict(
+                action=candidate_action,
+                price=candidate_price,
+                account=account,
+                broker_spec=broker_spec,
+                volume_lots=volume_lots,
+                daily_loss=Decimal("0"),
+                starting_balance=initial_balance,
+                instrument=instrument,
+                grid_spacing_pips=grid_settings.grid_spacing_pips,
+                remaining_daily_risk_budget=remaining_daily_risk_budget,
+                order_sink=run_broker_orders,
+            )
+            if resolved_handoff is not None:
+                order_kwargs["broker_spec_handoff"] = resolved_handoff
+            if spread_dec is not None:
+                order_kwargs["spread_model"] = SpreadModel(spread_dec)
+            if commission_model is not None:
+                order_kwargs["commission_model"] = commission_model
+            if normalized_account_currency is not None:
+                order_kwargs["account_currency"] = normalized_account_currency
+            place_simulated_broker_order(**order_kwargs)
+            candles_processed = index
+            stage = "candle_processing"
 
-        candidate_price = candidate["price"]
-        candidate_action = candidate["action"]
-        candidate_level_n = _normalize_to_tick_decimal(candidate_price, instrument)
-
-        # 3. Entry protections.
-        # Spread-aware broker simulation: candidate price is BID grid reference.
-        # No-spread path remains unchanged.
-        entry_tp_ref = candidate_price
-        exit_levels = calculate_exit_prices(
-            action=candidate_action,
-            entry_price=entry_tp_ref,
-            grid_spacing_pips=grid_settings.grid_spacing_pips,
-            instrument=instrument,
-        )
-        if is_level_touched(
-            candle_low, candle_high, exit_levels["take_profit"], instrument=instrument
-        ) or is_level_touched(
-            candle_low, candle_high, exit_levels["stop_loss"], instrument=instrument
-        ):
-            continue
-
-        if candidate_level_n in closed_levels_this_candle:
-            continue
-
-        # 4. Signal candidate before daily budget gate. Budget gate may block
-        # submission (fail-closed) but must not prevent exit processing.
-        signals_found.append(
-            {"action": candidate_action, "price": candidate_price, "time": candle_time}
-        )
-
-        # 5. Stage 3.4.3d.4.2: daily liquidation-equity + remaining stop-exposure gate.
-        # Uses current candle BID open (post-rollover, post-exit, pre-entry).
-        # Do not use close; do not reuse old gross-realized daily-loss gate.
-        boundary_bid_open_for_budget = _validate_boundary_bid_open(candle["open"])
-        remaining_daily_risk_budget = _resolve_broker_entry_daily_risk_budget(
-            account=account,
-            boundary_bid_open=boundary_bid_open_for_budget,
-            monetary_context=monetary_context,
-            daily_snapshot=daily_snapshot,
-        )
-        if remaining_daily_risk_budget is None:
-            continue
-        if remaining_daily_risk_budget < 0:
-            # Negative budget blocks new entries safely. Do not pass negative to
-            # order manager (its validator rejects negatives as invalid input).
-            continue
-
-        # 6. Submit broker order.
-        order_kwargs = dict(
-            action=candidate_action,
-            price=candidate_price,
-            account=account,
-            broker_spec=broker_spec,
-            volume_lots=volume_lots,
-            daily_loss=Decimal("0"),
-            starting_balance=initial_balance,
-            instrument=instrument,
-            grid_spacing_pips=grid_settings.grid_spacing_pips,
-            remaining_daily_risk_budget=remaining_daily_risk_budget,
-            order_sink=run_broker_orders,
-        )
-        if resolved_handoff is not None:
-            order_kwargs["broker_spec_handoff"] = resolved_handoff
-        if spread_dec is not None:
-            order_kwargs["spread_model"] = SpreadModel(spread_dec)
-        if commission_model is not None:
-            order_kwargs["commission_model"] = commission_model
-        if normalized_account_currency is not None:
-            order_kwargs["account_currency"] = normalized_account_currency
-        place_simulated_broker_order(**order_kwargs)
-
-    broker_orders = run_broker_orders
-    result = {
-        "candles_processed": len(data),
-        "grid_levels": grid_levels,
-        "signals": signals_found,
-        "broker_orders": broker_orders,
-        "exits": exits_found,
-        "account": account,
-    }
-    if resolved_handoff is not None:
-        result["broker_spec_provenance"] = {
-            "provenance": resolved_handoff.provenance,
-            "broker_verified": resolved_handoff.broker_verified,
-            "source": resolved_handoff.source,
+        stage = "result_construction"
+        broker_orders = run_broker_orders
+        result = {
+            "candles_processed": len(data),
+            "grid_levels": grid_levels,
+            "signals": signals_found,
+            "broker_orders": broker_orders,
+            "exits": exits_found,
+            "account": account,
         }
-    from analytics.performance import summarize_performance
+        if resolved_handoff is not None:
+            result["broker_spec_provenance"] = {
+                "provenance": resolved_handoff.provenance,
+                "broker_verified": resolved_handoff.broker_verified,
+                "source": resolved_handoff.source,
+            }
 
-    result["performance"] = summarize_performance(result)
-    return result
+        stage = "analytics"
+        from analytics.performance import summarize_performance
+
+        try:
+            result["performance"] = summarize_performance(result)
+        except Exception as exc:
+            raise BrokerSimulationAnalyticsError(
+                f"Broker simulation analytics failed: {exc}",
+                stage="analytics",
+                candles_processed=len(data),
+                orders_recorded=_successful_orders_count(),
+                exits_recorded=len(exits_found),
+                original_error=exc,
+                completed_result=result,
+            ) from exc
+
+        return result
+    except BrokerSimulationError:
+        raise
+    except (ValueError, TypeError) as exc:
+        # Preserve established public preflight/validation contract, while wrapping
+        # unexpected execution-time failures with structured diagnostics.
+        if stage in {"input_validation", "market_data", "account_creation", "grid_construction", "daily_snapshot"}:
+            raise
+        raise _wrap_unexpected(exc) from exc
+    except Exception as exc:
+        raise _wrap_unexpected(exc) from exc
