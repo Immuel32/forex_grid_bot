@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "forex-grid-bot"
+version = "0.1.0"
+description = "Simulation-focused Forex grid trading project for backend/domain modeling practice."
+readme = "README.md"
+dependencies = [
+    "pandas",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+namespaces = false
+include = [
+    "analytics*",
+    "backtesting*",
+    "brokers*",
+    "config*",
+    "execution*",
+    "market*",
+    "monitoring*",
+    "portfolio*",
+    "risk*",
+    "simulation*",
+    "strategy*",
+]
+exclude = [
+    "tests*",
+    "data*",
+    "docs*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
